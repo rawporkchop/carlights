@@ -1,0 +1,6 @@
+firmware/build/
+.DS_Store
+ios/*.xcodeproj/
+ios/build/
+xcuserdata/
+DerivedData/

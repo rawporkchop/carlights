@@ -3,7 +3,7 @@
 //
 // Hardware: one low-side logic-level N-MOSFET per channel (GPIO high = channel
 // on), common-anode 12 V RGBW strip.
-//   R = GPIO6, G = GPIO7, B = GPIO10, W = GPIO20
+//   R = GPIO10, G = GPIO7, B = GPIO20, W = GPIO6
 //
 // BLE protocol (see README.md): one service with two characteristics.
 //   state (read / write / write-without-response / notify), 8 bytes:
@@ -27,7 +27,7 @@
 #define FW_VERSION "0.1.0"
 
 // ---------------------------------------------------------------- hardware --
-static const uint8_t CH_PINS[4] = {6, 7, 10, 20};  // R, G, B, W
+static const uint8_t CH_PINS[4] = {10, 7, 20, 6};  // R, G, B, W
 static const char CH_NAMES[4] = {'R', 'G', 'B', 'W'};
 static const uint8_t PIN_STATUS_LED = 8;  // onboard LED, lit when LOW
 static const uint32_t PWM_FREQ_HZ = 2000;

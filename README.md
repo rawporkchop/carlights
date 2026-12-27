@@ -11,10 +11,10 @@ the same time.
 
 | Channel | GPIO | MOSFET drives      |
 |---------|------|--------------------|
-| Red     | 6    | strip R (−)        |
+| Red     | 10   | strip R (−)        |
 | Green   | 7    | strip G (−)        |
-| Blue    | 10   | strip B (−)        |
-| White   | 20   | strip W (−)        |
+| Blue    | 20   | strip B (−)        |
+| White   | 6    | strip W (−)        |
 
 - **MOSFETs:** one logic-level N-channel MOSFET per channel, switching the
   ground side.

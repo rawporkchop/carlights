@@ -29,6 +29,14 @@ struct ContentView: View {
         .onAppear {
             if ProcessInfo.processInfo.arguments.contains("-expand") { expanded = store.actions.first?.id }
         }
+        .task {
+            // "-animdemo": open and close the first card on a loop (simulator recordings).
+            guard ProcessInfo.processInfo.arguments.contains("-animdemo"), let id = store.actions.first?.id else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(2))
+                withAnimation(.spring(response: 0.42, dampingFraction: 0.88)) { expanded = expanded == id ? nil : id }
+            }
+        }
     }
 }
 
@@ -104,73 +112,109 @@ private struct ActionStack: View {
     @Binding var expanded: UUID?
     let glow: Color?
     @State private var confirmClear = false
-
-    private let insets = EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16)
+    @State private var dragging: UUID?
 
     var body: some View {
-        List {
-            CarView(status: ble.status, glow: glow)
-                .frame(height: 255)
-                .listRowBackground(Color.clear)
-                .listRowSeparator(.hidden)
-                .listRowInsets(EdgeInsets(top: 0, leading: 12, bottom: 0, trailing: 12))
+        ScrollView {
+            VStack(spacing: 12) {
+                CarView(status: ble.status, glow: glow)
+                    .frame(height: 255)
+                    .padding(.horizontal, -4)
 
-            HStack {
-                Spacer()
-                Button("Clear all", role: .destructive) { confirmClear = true }
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.white.opacity(store.actions.isEmpty ? 0.3 : 0.85))
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .glassEffect(.regular.interactive(), in: .capsule)
-                    .buttonStyle(.plain)
-                    .disabled(store.actions.isEmpty)
-                    .confirmationDialog("Clear all actions in this scene?", isPresented: $confirmClear,
-                                        titleVisibility: .visible) {
-                        Button("Clear all", role: .destructive) { withAnimation(.snappy) { store.clearActions() } }
-                    }
-            }
-            .listRowBackground(Color.clear)
-            .listRowSeparator(.hidden)
-            .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 2, trailing: 16))
-
-            ForEach($store.presets[store.selected].actions) { $action in
-                let index = store.actions.firstIndex(where: { $0.id == action.id }) ?? 0
-                ActionCard(action: $action,
-                           isActive: ble.status?.activeIndex == index && store.autoMode,
-                           isExpanded: expanded == action.id,
-                           toggle: { withAnimation(.snappy) { expanded = expanded == action.id ? nil : action.id } },
-                           duplicate: { withAnimation { store.duplicate(action.id) } },
-                           delete: { withAnimation { store.delete(action.id) } })
-                    .listRowBackground(Color.clear)
-                    .listRowSeparator(.hidden)
-                    .listRowInsets(insets)
-            }
-            .onMove { store.move(from: $0, to: $1) }
-
-            if store.actions.count < Store.maxActions {
-                Button {
-                    withAnimation(.snappy) {
-                        store.addAction()
-                        expanded = store.actions.last?.id
-                    }
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 20, weight: .semibold))
-                        .frame(maxWidth: .infinity, minHeight: 52)
-                        .contentShape(Rectangle())
+                HStack {
+                    Spacer()
+                    Button("Clear all", role: .destructive) { confirmClear = true }
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white.opacity(store.actions.isEmpty ? 0.3 : 0.85))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .glassEffect(.regular.interactive(), in: .capsule)
+                        .buttonStyle(.plain)
+                        .disabled(store.actions.isEmpty)
+                        .confirmationDialog("Clear all actions in this scene?", isPresented: $confirmClear,
+                                            titleVisibility: .visible) {
+                            Button("Clear all", role: .destructive) { withAnimation(.snappy) { store.clearActions() } }
+                        }
                 }
-                .buttonStyle(.plain)
-                .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 22))
-                .listRowBackground(Color.clear)
-                .listRowSeparator(.hidden)
-                .listRowInsets(insets)
-                .accessibilityLabel("Add action")
+
+                ForEach($store.presets[store.selected].actions) { $action in
+                    let id = action.id
+                    let index = store.actions.firstIndex(where: { $0.id == id }) ?? 0
+                    ActionCard(action: $action,
+                               isActive: ble.status?.activeIndex == index && store.autoMode,
+                               isExpanded: expanded == id,
+                               toggle: { withAnimation(.spring(response: 0.42, dampingFraction: 0.88)) {
+                                   expanded = expanded == id ? nil : id
+                               } },
+                               duplicate: { withAnimation(.snappy) { store.duplicate(id) } },
+                               delete: { withAnimation(.snappy) { store.delete(id) } })
+                        .opacity(dragging == id ? 0.35 : 1)
+                        .scaleEffect(dragging == id ? 0.97 : 1)
+                        // Long-press to lift, drag over other cards to reorder.
+                        .onDrag {
+                            dragging = id
+                            return NSItemProvider(object: id.uuidString as NSString)
+                        }
+                        .onDrop(of: [.text], delegate: ReorderDrop(target: id, dragging: $dragging, store: store))
+                        .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
+                }
+
+                if store.actions.count < Store.maxActions {
+                    Button {
+                        withAnimation(.spring(response: 0.42, dampingFraction: 0.88)) {
+                            store.addAction()
+                            expanded = store.actions.last?.id
+                        }
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 20, weight: .semibold))
+                            .frame(maxWidth: .infinity, minHeight: 52)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 22))
+                    .accessibilityLabel("Add action")
+                }
             }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 12)
+            .animation(.snappy, value: dragging)
         }
-        .listStyle(.plain)
-        .scrollContentBackground(.hidden)
-        .environment(\.defaultMinListRowHeight, 0)
+        .scrollIndicators(.hidden)
+        // A drop outside any card still ends the drag.
+        .onDrop(of: [.text], delegate: EndDrag(dragging: $dragging))
+    }
+}
+
+/// Moves the dragged card into the hovered card's slot as soon as it enters.
+private struct ReorderDrop: DropDelegate {
+    let target: UUID
+    @Binding var dragging: UUID?
+    let store: Store
+
+    func dropEntered(info: DropInfo) {
+        guard let d = dragging, d != target,
+              let from = store.actions.firstIndex(where: { $0.id == d }),
+              let to = store.actions.firstIndex(where: { $0.id == target }) else { return }
+        withAnimation(.snappy) {
+            store.move(from: IndexSet(integer: from), to: to > from ? to + 1 : to)
+        }
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? { DropProposal(operation: .move) }
+
+    func performDrop(info: DropInfo) -> Bool {
+        dragging = nil
+        return true
+    }
+}
+
+private struct EndDrag: DropDelegate {
+    @Binding var dragging: UUID?
+    func dropUpdated(info: DropInfo) -> DropProposal? { DropProposal(operation: .move) }
+    func performDrop(info: DropInfo) -> Bool {
+        dragging = nil
+        return true
     }
 }
 

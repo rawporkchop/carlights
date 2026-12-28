@@ -236,7 +236,7 @@ open CarLights.xcodeproj
 - The card the board is currently showing gets a glowing outline.
 
 **Demo mode:** for simulator screenshots, launching with `-demo` fakes a board
-and fills in sample actions. Add `-expand` to open the first card, or `-asleep`
+and fills in sample actions. Add `-expand` to open the first card, `-animdemo` to open and close it in a loop, or `-asleep`
 to show an unreachable board.
 
 **TestFlight** (team 7Q2UN5YS5T, bundle ID `com.rawporkchop.carlights`):

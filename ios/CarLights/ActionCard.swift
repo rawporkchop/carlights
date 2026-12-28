@@ -12,11 +12,18 @@ struct ActionCard: View {
         VStack(alignment: .leading, spacing: 18) {
             header
             if isExpanded {
+                // Drawer: the card's bottom edge slides down and uncovers the
+                // editor (clipped to the card), which settles in from above.
                 editor
-                    .transition(.opacity.combined(with: .move(edge: .top)))
+                    .transition(.asymmetric(
+                        insertion: .opacity.combined(with: .offset(y: -14))
+                            .animation(.easeOut(duration: 0.28).delay(0.04)),
+                        removal: .opacity.animation(.easeIn(duration: 0.12))))
             }
         }
         .padding(16)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .clipShape(.rect(cornerRadius: 24))
         .glassEffect(.regular.tint(Color.black.opacity(0.25)), in: .rect(cornerRadius: 24))
         .overlay {
             RoundedRectangle(cornerRadius: 24)

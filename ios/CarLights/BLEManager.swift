@@ -1,5 +1,6 @@
 import CoreBluetooth
 import Foundation
+import UIKit
 
 /// Talks to the CarLights board. The board is the source of truth: on every
 /// connect the app downloads all scenes, the active scene and the mode, and
@@ -42,6 +43,11 @@ final class BLEManager: NSObject, ObservableObject {
     private var writing = false
     private var pending: (doc: Data, control: [UInt8])?
     private var syncWork: DispatchWorkItem?
+    // Keepalive: the board sleeps 10 s after the last write, so while the app
+    // is open in the foreground it pings every 4 s. In the background it
+    // stops, and the board is free to sleep (and disconnects first).
+    private var keepalive: Timer?
+    private var pingInFlight = false
 
     init(demo: Bool = false) {
         super.init()
@@ -58,7 +64,26 @@ final class BLEManager: NSObject, ObservableObject {
             }
         } else {
             central = CBCentralManager(delegate: self, queue: .main)
+            let nc = NotificationCenter.default
+            nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.startKeepalive()
+            }
+            nc.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.keepalive?.invalidate()
+                self?.keepalive = nil
+            }
         }
+    }
+
+    private func startKeepalive() {
+        keepalive?.invalidate()
+        keepalive = Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in self?.ping() }
+    }
+
+    private func ping() {
+        guard link == .connected, !writing, !downloading, !pingInFlight, let per = peripheral, let sc = scenesChar else { return }
+        pingInFlight = true
+        per.writeValue(Data([0x20]), for: sc, type: .withResponse)
     }
 
     // MARK: - App → board
@@ -83,7 +108,7 @@ final class BLEManager: NSObject, ObservableObject {
 
     private func flushSync() {
         guard synced, let p = pending, let sc = scenesChar, let cc = controlChar, let per = peripheral else { return }
-        if writing { return }  // re-run when the queue drains
+        if writing || pingInFlight { return }  // re-run when the write in flight completes
         pending = nil
         if p.doc != boardDoc {
             let chunk = min(180, per.maximumWriteValueLength(for: .withoutResponse)) - 3
@@ -186,6 +211,7 @@ final class BLEManager: NSObject, ObservableObject {
     }
 
     private func resetLink() {
+        pingInFlight = false
         controlChar = nil
         scenesChar = nil
         queue = []
@@ -294,6 +320,12 @@ extension BLEManager: CBPeripheralDelegate {
     }
 
     func peripheral(_ p: CBPeripheral, didWriteValueFor c: CBCharacteristic, error: Error?) {
+        if pingInFlight {
+            // Pings only go out with nothing else in flight, so this is its reply.
+            pingInFlight = false
+            if pending != nil { flushSync() }
+            return
+        }
         if downloading { return }  // download requests: the reply arrives as a notification
         if error != nil {
             // The board refused part of an upload: resync from the board.

@@ -187,6 +187,12 @@ message leaves the old document in place.
 notifies `11 total16 off16 data…`, at most `max` bytes. Repeat until
 `off + len = total`.
 
+**Keepalive:** the app writes `20` to the scenes characteristic every 4 s
+while it is open in the foreground. The board sleeps 10 s after the last
+write, so it stays awake while you edit and can sleep once the app is closed.
+Before sleeping, the board disconnects the phone, so the app locks editing
+straight away.
+
 **Status** (13 bytes, notified at most 10 times a second, and only on change):
 
 | Byte | Contents |

@@ -141,8 +141,14 @@ private struct ActionStack: View {
     /// sending its scenes (shimmer). Nothing responds to touch.
     private var skeleton: some View {
         let cached = store.actions.isEmpty ? Store.placeholderActions : store.actions
+        let loading = ble.link == .connected
         return VStack(spacing: 12) {
             HStack {
+                Label(loading ? "Loading scenes" : "Board asleep · open a door to wake it",
+                      systemImage: loading ? "arrow.down.circle" : "moon.zzz.fill")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .unredacted()
                 Spacer()
                 Text("Clear all")
                     .font(.subheadline.weight(.semibold))
@@ -159,7 +165,7 @@ private struct ActionStack: View {
         .redacted(reason: .placeholder)
         .allowsHitTesting(false)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(ble.link == .connected ? "Loading scenes from the board" : "Board asleep")
+        .accessibilityLabel(loading ? "Loading scenes from the board" : "Board asleep. Editing is available once it wakes.")
         .transition(.opacity)
     }
 

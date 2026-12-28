@@ -42,7 +42,7 @@
 #include "scenes.h"
 
 #define FW_NAME    "CarLights"
-#define FW_VERSION "0.4.0"
+#define FW_VERSION "0.4.1"
 
 // ---------------------------------------------------------------- hardware --
 static const uint8_t CH_PINS[4] = {10, 7, 20, 6};  // R, G, B, W
@@ -272,7 +272,10 @@ static void serviceStatus() {
 
 // ------------------------------------------------------------ BLE handlers --
 class ServerCallbacks : public BLEServerCallbacks {
-  void onConnect(BLEServer *) override { bleConnected = true; }
+  void onConnect(BLEServer *) override {
+    bleConnected = true;
+    bleActivity = true;  // a fresh connection gets the full idle window
+  }
   void onDisconnect(BLEServer *) override {
     bleConnected = false;
     needAdvertise = true;
@@ -291,6 +294,10 @@ class QueueCallbacks : public BLECharacteristicCallbacks {
     memcpy(m.data, v.c_str(), min((size_t)v.length(), sizeof(m.data)));
     xQueueSend(bleQueue, &m, 0);
   }
+  // ESP32 core 3.3.0 (NimBLE) calls onWrite(c) AND onWrite(c, desc) for each
+  // write, and the default onWrite(c, desc) calls onWrite(c) again: every
+  // write would arrive twice. Swallow the second call.
+  void onWrite(BLECharacteristic *, ble_gap_conn_desc *) override {}
 
  private:
   uint8_t kind_;
@@ -311,6 +318,10 @@ static void serviceBle() {
         Serial.println("ble: bad control write");
         publishControl(true);  // tell the phone what is really set
       }
+    } else if (m.len == 1 && m.data[0] == 0x20) {
+      // Keepalive: the app sends one every few seconds while it is open, so
+      // the board stays awake while someone is editing. Activity is counted
+      // in onWrite; there is nothing else to do.
     } else if (m.len >= 1 && m.data[0] == 0x10) {
       uint8_t out[200];
       size_t n = scenes::downloadChunk(sceneDoc, sceneDocLen, m.data, m.len, out, sizeof(out));
@@ -441,6 +452,13 @@ static void printCar() {
 
 // ------------------------------------------------------------- deep sleep --
 static void enterDeepSleep() {
+  // Drop the phone first, so the app sees the board go and stops editing at
+  // once instead of writing into the void until iOS times the link out.
+  if (bleConnected) {
+    Serial.println("sleep: disconnecting phone");
+    server->disconnect(server->getConnId());
+    for (uint32_t t0 = millis(); bleConnected && millis() - t0 < 300;) delay(10);
+  }
   Serial.println("sleep: fading out");
   for (int i = 0; i < 4; i++) {
     fadeFrom[i] = level[i];

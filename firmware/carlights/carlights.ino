@@ -54,6 +54,10 @@ static const gpio_num_t PIN_CAN_RX = GPIO_NUM_4;
 // mode the controller only ever outputs recessive (high) on it.
 static const gpio_num_t PIN_CAN_TX_UNUSED = GPIO_NUM_21;
 static const uint32_t SLEEP_AFTER_IDLE_MS = 10000;
+// CAN bit stuffing limits a dominant (low) run to ~17 bits (136 us at 125k),
+// so RXD low for longer than this is a wiring fault, not traffic.
+static const uint32_t CAN_STUCK_LOW_US = 2000;
+static const uint64_t STUCK_RETRY_SLEEP_US = 60ULL * 1000000ULL;
 
 // -------------------------------------------------------------------- BLE --
 #define SERVICE_UUID "384fe3c3-6530-4631-9b6e-e4c9c087b2f2"
@@ -319,6 +323,7 @@ static void printCar() {
                 canRunning ? "listen-only" : "STOPPED", (unsigned long)carState.frames,
                 (unsigned long)st.rx_missed_count, (unsigned long)(millis() - lastActivityMs),
                 autoSleep ? "on" : "off", HWCDC::isPlugged() ? "host" : "none");
+  Serial.printf("can: GPIO%d reads %s\n", (int)PIN_CAN_RX, digitalRead(PIN_CAN_RX) ? "HIGH" : "LOW");
   Serial.printf("car: power=%s security=%s\n", car::powerModeName(carState.powerMode),
                 car::securityName(carState.security));
   for (int i = 0; i < car::DOOR_COUNT; i++) {
@@ -348,8 +353,22 @@ static void enterDeepSleep() {
   // Bus woke up during the fade? Stay awake.
   pinMode(PIN_CAN_RX, INPUT_PULLUP);
   delay(2);
-  bool busActive = false;
-  for (uint32_t t0 = millis(); millis() - t0 < 50 && !busActive;) busActive = digitalRead(PIN_CAN_RX) == LOW;
+  uint32_t samples = 0, lows = 0, run = 0, longestRunUs = 0, runStart = 0;
+  for (uint32_t t0 = micros(); micros() - t0 < 50000;) {
+    bool low = digitalRead(PIN_CAN_RX) == LOW;
+    samples++;
+    if (low) {
+      lows++;
+      if (!run++) runStart = micros();
+      longestRunUs = max(longestRunUs, micros() - runStart);
+    } else {
+      run = 0;
+    }
+  }
+  Serial.printf("sleep: GPIO%d over 50 ms: %lu/%lu samples low, longest low %lu us\n", (int)PIN_CAN_RX,
+                (unsigned long)lows, (unsigned long)samples, (unsigned long)longestRunUs);
+  bool stuckLow = longestRunUs >= CAN_STUCK_LOW_US;
+  bool busActive = lows > 0 && !stuckLow;
   if (busActive) {
     Serial.println("sleep: cancelled, CAN bus active");
     canRunning = canBegin();
@@ -371,8 +390,16 @@ static void enterDeepSleep() {
 
   gpio_pullup_en(PIN_CAN_RX);
   gpio_pulldown_dis(PIN_CAN_RX);
-  esp_deep_sleep_enable_gpio_wakeup(1ULL << PIN_CAN_RX, ESP_GPIO_WAKEUP_GPIO_LOW);
-  Serial.printf("sleep: deep sleep, wake when GPIO%d goes low\n", (int)PIN_CAN_RX);
+  if (stuckLow) {
+    // A wake-on-low would fire at once and loop; retry on a timer instead.
+    esp_sleep_enable_timer_wakeup(STUCK_RETRY_SLEEP_US);
+    Serial.printf("WARNING: GPIO%d is stuck LOW (check the transceiver's power and RXD wiring); "
+                  "sleeping with a 60 s timer wake instead of CAN wake\n",
+                  (int)PIN_CAN_RX);
+  } else {
+    esp_deep_sleep_enable_gpio_wakeup(1ULL << PIN_CAN_RX, ESP_GPIO_WAKEUP_GPIO_LOW);
+    Serial.printf("sleep: deep sleep, wake when GPIO%d goes low\n", (int)PIN_CAN_RX);
+  }
   Serial.flush();
   delay(20);
   esp_deep_sleep_start();
@@ -495,7 +522,7 @@ void setup() {
   for (int i = 0; i < 4; i++) gpio_hold_dis((gpio_num_t)CH_PINS[i]);
   gpio_hold_dis((gpio_num_t)PIN_STATUS_LED);
   gpio_deep_sleep_hold_dis();
-  bool wokeByCan = esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_GPIO;
+  esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
 
   Serial.begin(115200);
   delay(200);
@@ -504,7 +531,9 @@ void setup() {
     if (lastDuty[i] == -2) Serial.printf("ERROR: PWM attach failed on GPIO%u\n", CH_PINS[i]);
   }
 
-  Serial.printf("wake: %s\n", wokeByCan ? "CAN bus activity on GPIO4" : "power-on or reset");
+  Serial.printf("wake: %s\n", cause == ESP_SLEEP_WAKEUP_GPIO    ? "CAN bus activity on GPIO4"
+                               : cause == ESP_SLEEP_WAKEUP_TIMER ? "60 s retry timer (GPIO4 was stuck low)"
+                                                                 : "power-on or reset");
   canRunning = canBegin();
   lastActivityMs = millis();
 

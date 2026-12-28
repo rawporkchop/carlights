@@ -71,6 +71,11 @@ How it sleeps and wakes:
    change as `car: ...` on the serial console. `can` shows the current car
    state.
 
+If RXD is stuck low (an unpowered transceiver, or a short to GND), the board
+can't wake on CAN: a wake-on-low would fire immediately. In that case it prints
+a warning and sleeps with a 60 s timer wake instead. `can` shows the current
+level on GPIO4, which should read HIGH while the bus is idle.
+
 Bench test: unplug USB from the computer and power the board some other way.
 Wait 10 s for it to sleep, then briefly connect GPIO4 to GND to wake it. You can
 also type `sleep` to force sleep; the USB serial port drops when it does.

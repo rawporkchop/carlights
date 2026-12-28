@@ -29,7 +29,8 @@ the same time.
   the engine runs and spikes higher, so never feed it to the board directly.
 - **Ground:** the board, the buck converter and the MOSFET sources share one
   ground.
-- **Pins to leave alone** (GPIO4 is taken by CAN RXD, see below):
+- **Pins to leave alone** (GPIO4 is CAN RXD and GPIO21 is the unconnected
+  CAN TX placeholder, see below):
   - GPIO8 is the onboard LED, which the firmware uses for status.
   - GPIO9 is the BOOT button.
   - GPIO18 and GPIO19 carry USB.
@@ -46,7 +47,9 @@ stays off while a phone is connected.
 | TXD | **3.3 V**, not the ESP32, so the node can never drive the bus |
 | VCC / GND | board 3.3 V / GND (use a 3.3 V transceiver, or level-shift RXD) |
 
-The CAN controller runs listen-only and has no TX pin routed. In listen-only
+The CAN controller runs listen-only. The driver requires a TX pin, so it is
+given GPIO21, which must stay unconnected. In listen-only mode GPIO21 only ever
+outputs recessive (high). In listen-only
 mode it never sends frames, ACKs or error flags.
 
 How it sleeps and wakes:

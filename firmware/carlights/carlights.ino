@@ -50,6 +50,9 @@ static const float GAMMA = 2.2f;
 // ---------------------------------------------------------------- CAN bus --
 // Only GPIO0-5 can wake the C3 from deep sleep.
 static const gpio_num_t PIN_CAN_RX = GPIO_NUM_4;
+// The driver insists on a TX pin. GPIO21 is left unconnected: in listen-only
+// mode the controller only ever outputs recessive (high) on it.
+static const gpio_num_t PIN_CAN_TX_UNUSED = GPIO_NUM_21;
 static const uint32_t SLEEP_AFTER_IDLE_MS = 10000;
 
 // -------------------------------------------------------------------- BLE --
@@ -90,6 +93,7 @@ static volatile bool bleActivity = false;
 
 static car::State carState;
 static bool canRunning = false;
+static char canError[64] = "";
 static bool autoSleep = true;
 static uint32_t lastActivityMs = 0;  // last CAN frame, BLE write or serial command
 
@@ -264,24 +268,26 @@ static void setupBle() {
 static void printCarEvent(const char *text) { Serial.printf("car: %s\n", text); }
 
 static bool canBegin() {
-  // Listen-only: the controller never sends a frame, an ACK or an error flag,
-  // and no TX pin is routed at all.
-  twai_general_config_t g = TWAI_GENERAL_CONFIG_DEFAULT(TWAI_IO_UNUSED, PIN_CAN_RX, TWAI_MODE_LISTEN_ONLY);
+  // Listen-only: the controller never sends a frame, an ACK or an error flag.
+  twai_general_config_t g = TWAI_GENERAL_CONFIG_DEFAULT(PIN_CAN_TX_UNUSED, PIN_CAN_RX, TWAI_MODE_LISTEN_ONLY);
   g.rx_queue_len = 64;
   twai_timing_config_t t = TWAI_TIMING_CONFIG_125KBITS();
   twai_filter_config_t f = TWAI_FILTER_CONFIG_ACCEPT_ALL();
   esp_err_t err = twai_driver_install(&g, &t, &f);
   if (err != ESP_OK) {
-    Serial.printf("ERROR: CAN driver install failed: %s\n", esp_err_to_name(err));
+    snprintf(canError, sizeof(canError), "driver install: %s", esp_err_to_name(err));
+    Serial.printf("ERROR: CAN %s\n", canError);
     return false;
   }
   err = twai_start();
   if (err != ESP_OK) {
-    Serial.printf("ERROR: CAN start failed: %s\n", esp_err_to_name(err));
+    snprintf(canError, sizeof(canError), "start: %s", esp_err_to_name(err));
+    Serial.printf("ERROR: CAN %s\n", canError);
     twai_driver_uninstall();
     return false;
   }
   gpio_pullup_en(PIN_CAN_RX);  // recessive level when no transceiver is attached
+  canError[0] = 0;
   return true;
 }
 
@@ -308,6 +314,7 @@ static void serviceCan() {
 static void printCar() {
   twai_status_info_t st = {};
   if (canRunning) twai_get_status_info(&st);
+  if (canError[0]) Serial.printf("can: last error: %s\n", canError);
   Serial.printf("can: %s, frames=%lu missed=%lu idle=%lums autosleep=%s usb=%s\n",
                 canRunning ? "listen-only" : "STOPPED", (unsigned long)carState.frames,
                 (unsigned long)st.rx_missed_count, (unsigned long)(millis() - lastActivityMs),

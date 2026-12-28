@@ -125,37 +125,82 @@ upload again.
 - `test` turns each channel on fully for 1 s, which checks the wiring.
 - `info` shows the firmware version and pin map.
 
-## BLE protocol
+## Routines and BLE protocol
+
+The app authors a **routine stack**, and the board evaluates it on its own
+against the car's CAN data, so it works with no phone nearby.
+- **A routine** reads "while <trigger> is <state>, show <R G B W at
+  brightness>". It has an in-delay (how long the condition must hold first), an
+  out-delay (how long it stays after the condition stops) and a fade time.
+- **Priority:** each loop the board ticks every routine's timers, then walks
+  the stack from the top and shows the first active routine, skipping the rest.
+- **No active routine:** the strip fades to off.
+- **Code:** see `firmware/carlights/routines.h`, with host tests in
+  `firmware/test/routines_test.cpp`.
+
+| Trigger (source byte) | States (state byte) |
+|---|---|
+| 0 always | — |
+| 1 any door, 2 driver, 3 passenger, 4 rear-left, 5 rear-right | 0 open, 1 closed, 2 locked, 3 unlocked |
+| 6 power | 0 off, 1 accessory on (ACC/ON/running), 2 ignition on, 3 engine running |
+| 7 alarm | 0 armed, 1 disarmed |
+
+For "any door", open and unlocked mean at least one door. Closed and locked
+mean all four (and all four known). Car data that isn't known yet never matches.
 
 The board advertises as `CarLights` with the service
-`384fe3c3-6530-4631-9b6e-e4c9c087b2f2`.
+`a919c11d-90bb-4000-b145-6d0291ecd904`.
 
-| Characteristic | UUID | Properties |
+| Characteristic | UUID | Format |
 |---|---|---|
-| state | `69d3fffc-838f-48be-86bc-c4f57791c058` | read, write, write without response, notify |
-| info  | `db9d36d9-f57d-43c0-b5bd-8bffecb8ecc5` | read (UTF-8 version/pin string) |
+| control | `77628690-0961-4c2b-8ab8-d1d1d256ae35` | read, write, notify; 1 byte: 0 = off, 1 = auto |
+| routines | `1d2c7693-abff-41ec-9d0e-06bdb6e7ba12` | write with response; see below |
+| status | `8a2892eb-2905-4630-b61d-60323a45e787` | read, notify; 12 bytes, see below |
+| info | `db9d36d9-f57d-43c0-b5bd-8bffecb8ecc5` | read; firmware name, version, pins |
 
-The state value is 8 bytes:
+**Routines upload.** Each item below is one write:
+1. `01 n`: begin; n routines follow (at most 16).
+2. `02 i` + 14 bytes: routine i, encoded as:
+   - source, state
+   - R, G, B, W
+   - brightness
+   - in-delay ms, out-delay ms, fade ms (each u16, little-endian)
+   - flags (bit 0 = enabled)
+3. `03`: commit.
 
-| Byte | Meaning |
+The live stack is replaced, and saved to flash, only when all n routines
+arrived. Any bad message leaves the old stack running.
+
+**Status** (12 bytes, notified at most 10 times a second, and only on change):
+
+| Byte | Contents |
 |---|---|
-| 0 | flags: bit 0 = on; the other bits must be 0 |
-| 1–4 | red, green, blue, white (0–255) |
-| 5 | brightness (0–255), applied to all four channels |
-| 6–7 | fade time in ms, little-endian |
-
-- A 6-byte write keeps the current fade time.
-- The board ignores writes with any other length or with reserved bits set.
-- It sends a notification only for changes that did not come from BLE (for
-  example, the serial console).
+| 0 | bit 0 = CAN frames in the last 2 s |
+| 1 | power mode (0xFF unknown) |
+| 2 | doors open: bits 0–3 = driver, passenger, rear-left, rear-right; bits 4–7 = known |
+| 3 | doors unlocked: same layout as byte 2 |
+| 4 | security (0xFF unknown) |
+| 5 | index of the routine shown (0xFF none) |
+| 6 | mode |
+| 7–10 | R, G, B, W shown |
+| 11 | brightness shown |
 
 There is no pairing yet, so anyone nearby running a BLE app could change the
-colours.
+lights.
+
+**Serial bench commands:** with no CAN bus, `sim` fakes the car state:
+- `sim driver open|closed|locked|unlocked`; the other doors are `passenger`,
+  `rl` and `rr`.
+- `sim power off|acc|on|run`
+- `sim alarm armed|disarmed`
+
+`routines` lists the stack and marks active routines with `*`. `mode auto|off`
+switches the mode.
 
 ## iPhone app
 
-The app is SwiftUI with CoreBluetooth, for iOS 17 and later. The Xcode project
-is generated from `ios/project.yml`:
+The app is SwiftUI with CoreBluetooth and Liquid Glass, for iOS 26 and later.
+The Xcode project is generated from `ios/project.yml`:
 
 ```sh
 cd ios
@@ -163,12 +208,26 @@ xcodegen generate
 open CarLights.xcodeproj
 ```
 
-**First launch:**
-- The app finds the first CarLights board and remembers it.
-- From then on it reconnects automatically whenever the board powers up.
-- To switch boards, use ⋯ → Forget this board.
-- The controls stay disabled until the board's current state has been read,
-  so the app never overwrites it with its defaults.
+**The screen:**
+- **Header:** a glass power button switches between auto (follow the actions)
+  and off.
+- **Car:** a top-down car whose doors swing open, with a lock state beside each
+  door and the power mode below.
+- **Action stack:** glass cards, highest priority at the top. Long-press a card
+  to drag it. Tap a card to edit its trigger, colour wheel, brightness, white,
+  in-delay, out-delay and fade. The ⋯ menu duplicates or deletes it.
+- **Presets:** four glass preset slots along the bottom, which start out empty.
+  Long-press a slot to clear it.
+- **Background:** follows the colour the LEDs are showing, dimmed.
+
+**Syncing:**
+- The app is the source of truth. It uploads the selected preset's stack and
+  the mode on every change (0.3 s after you stop editing) and on every
+  reconnect.
+- The card the board is currently showing gets a glowing outline.
+
+**Demo mode:** launching with `-demo` (or `-demo -expand`) fakes a board and
+fills in sample actions, for simulator screenshots.
 
 **TestFlight** (team 7Q2UN5YS5T, bundle ID `com.rawporkchop.carlights`):
 1. In App Store Connect, go to My Apps → + → New App: iOS, bundle ID

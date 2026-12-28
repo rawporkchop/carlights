@@ -32,8 +32,9 @@ final class BLEManager: NSObject, ObservableObject {
     init(demo: Bool = false) {
         super.init()
         if demo {
-            link = .connected
-            status = .demo
+            let asleep = ProcessInfo.processInfo.arguments.contains("-asleep")
+            link = asleep ? .connecting : .connected
+            status = asleep ? nil : .demo
         } else {
             central = CBCentralManager(delegate: self, queue: .main)
         }

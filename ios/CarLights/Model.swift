@@ -143,14 +143,14 @@ struct Preset: Codable, Identifiable, Equatable {
 }
 
 final class Store: ObservableObject {
-    static let presetCount = 4
+    static let maxScenes = 9
     static let maxActions = 16
 
     @Published var presets: [Preset] { didSet { save() } }
     @Published var selected: Int { didSet { save() } }
     @Published var autoMode: Bool { didSet { save() } }
 
-    private let key = "store.v1"
+    private let key = "store.v2"
     private let persist: Bool
 
     private struct Saved: Codable {
@@ -161,17 +161,26 @@ final class Store: ObservableObject {
 
     init(demo: Bool = false) {
         persist = !demo
-        if !demo, let data = UserDefaults.standard.data(forKey: key),
-           let s = try? JSONDecoder().decode(Saved.self, from: data), s.presets.count == Self.presetCount {
-            presets = s.presets
-            selected = min(max(s.selected, 0), Self.presetCount - 1)
+        var loaded: Saved?
+        if !demo, let data = UserDefaults.standard.data(forKey: key) {
+            loaded = try? JSONDecoder().decode(Saved.self, from: data)
+        } else if !demo, let data = UserDefaults.standard.data(forKey: "store.v1"),
+                  var old = try? JSONDecoder().decode(Saved.self, from: data) {
+            // v1 had four fixed slots: keep the ones that were used.
+            old.presets = old.presets.filter { !$0.actions.isEmpty }
+            old.selected = 0
+            loaded = old
+        }
+        if let s = loaded, !s.presets.isEmpty {
+            presets = Array(s.presets.prefix(Self.maxScenes))
+            selected = min(max(s.selected, 0), min(s.presets.count, Self.maxScenes) - 1)
             autoMode = s.autoMode
         } else {
-            presets = (0..<Self.presetCount).map { _ in Preset() }
+            presets = [Preset()]
             selected = 0
             autoMode = true
         }
-        if demo { presets[0].actions = Store.demoActions }
+        if demo { presets = [Preset(actions: Store.demoActions), Preset()] }
     }
 
     var actions: [Action] {
@@ -193,7 +202,21 @@ final class Store: ObservableObject {
 
     func move(from: IndexSet, to: Int) { actions.move(fromOffsets: from, toOffset: to) }
 
-    func clearPreset(_ i: Int) { presets[i].actions = [] }
+    func clearActions() { actions = [] }
+
+    /// New scene = copy of the active one, appended and selected.
+    func addScene() {
+        guard presets.count < Self.maxScenes else { return }
+        presets.append(Preset(actions: actions.map { $0.duplicated() }))
+        selected = presets.count - 1
+    }
+
+    func removeActiveScene() {
+        guard presets.count > 1 else { return }
+        let i = selected
+        selected = max(0, i - 1)
+        presets.remove(at: i)
+    }
 
     private func save() {
         guard persist, let data = try? JSONEncoder().encode(Saved(presets: presets, selected: selected, autoMode: autoMode))

@@ -17,14 +17,12 @@ struct ContentView: View {
                 Header()
                     .padding(.horizontal, 20)
                     .padding(.top, 8)
-                CarView(status: ble.status, glow: ledColor)
-                    .frame(height: 225)
-                    .padding(.horizontal, 12)
-                ActionStack(expanded: $expanded)
+                ActionStack(expanded: $expanded, glow: ledColor)
             }
         }
         .safeAreaInset(edge: .bottom) {
-            PresetBar()
+            SceneBar()
+                .padding(.horizontal, 16)
                 .padding(.bottom, 4)
         }
         .animation(.easeInOut(duration: 0.6), value: ble.status)
@@ -56,17 +54,12 @@ private struct Background: View {
 // MARK: - Header
 
 private struct Header: View {
-    @EnvironmentObject private var store: Store
     @EnvironmentObject private var ble: BLEManager
 
     var body: some View {
         HStack(alignment: .center) {
             Text("CarLights")
                 .font(.largeTitle.weight(.bold))
-            Circle()
-                .fill(ble.link == .connected ? Color.green : Color.orange)
-                .frame(width: 7, height: 7)
-                .opacity(ble.link == .connected ? 0.9 : 0.7)
                 .contextMenu {
                     Button("Forget board", systemImage: "xmark.circle", role: .destructive) { ble.forgetDevice() }
                 }
@@ -76,35 +69,71 @@ private struct Header: View {
     }
 }
 
+/// Auto / off. While the board can't be reached (deep sleep turns its radio
+/// off) the button shows a moon and can't be pressed.
 private struct PowerButton: View {
     @EnvironmentObject private var store: Store
+    @EnvironmentObject private var ble: BLEManager
 
     var body: some View {
-        let on = store.autoMode
+        let asleep = ble.link != .connected
+        let on = store.autoMode && !asleep
         Button {
             store.autoMode.toggle()
         } label: {
-            Image(systemName: "power")
+            Image(systemName: asleep ? "moon.zzz.fill" : "power")
                 .font(.system(size: 20, weight: .semibold))
                 .foregroundStyle(on ? Color.white : Color.white.opacity(0.45))
+                .contentTransition(.symbolEffect(.replace))
                 .frame(width: 52, height: 52)
         }
         .buttonStyle(.plain)
+        .disabled(asleep)
         .glassEffect(on ? .regular.tint(.white.opacity(0.18)).interactive() : .regular.interactive(), in: .circle)
-        .sensoryFeedback(.impact(weight: .medium), trigger: on)
-        .accessibilityLabel(on ? "Lights follow actions. Turn off" : "Lights off. Follow actions")
+        .sensoryFeedback(.impact(weight: .medium), trigger: store.autoMode)
+        .animation(.snappy, value: asleep)
+        .accessibilityLabel(asleep ? "Board asleep" : (on ? "Lights follow actions. Turn off" : "Lights off. Follow actions"))
     }
 }
 
-// MARK: - Action stack
+// MARK: - Car + action stack (one scroll view)
 
 private struct ActionStack: View {
     @EnvironmentObject private var store: Store
     @EnvironmentObject private var ble: BLEManager
     @Binding var expanded: UUID?
+    let glow: Color?
+    @State private var confirmClear = false
+
+    private let insets = EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16)
 
     var body: some View {
         List {
+            CarView(status: ble.status, glow: glow)
+                .frame(height: 255)
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+                .listRowInsets(EdgeInsets(top: 0, leading: 12, bottom: 0, trailing: 12))
+
+            HStack {
+                Spacer()
+                Button("Clear all", role: .destructive) { confirmClear = true }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white.opacity(store.actions.isEmpty ? 0.3 : 0.85))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .glassEffect(.regular.interactive(), in: .capsule)
+                    .buttonStyle(.plain)
+                    .disabled(store.actions.isEmpty)
+                    .confirmationDialog("Clear all actions in this scene?", isPresented: $confirmClear,
+                                        titleVisibility: .visible) {
+                        Button("Clear all", role: .destructive) { withAnimation(.snappy) { store.clearActions() } }
+                    }
+            }
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
+            .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 2, trailing: 16))
+
             ForEach($store.presets[store.selected].actions) { $action in
                 let index = store.actions.firstIndex(where: { $0.id == action.id }) ?? 0
                 ActionCard(action: $action,
@@ -115,7 +144,7 @@ private struct ActionStack: View {
                            delete: { withAnimation { store.delete(action.id) } })
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
-                    .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+                    .listRowInsets(insets)
             }
             .onMove { store.move(from: $0, to: $1) }
 
@@ -135,7 +164,7 @@ private struct ActionStack: View {
                 .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 22))
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
-                .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+                .listRowInsets(insets)
                 .accessibilityLabel("Add action")
             }
         }
@@ -145,39 +174,74 @@ private struct ActionStack: View {
     }
 }
 
-// MARK: - Presets
+// MARK: - Scenes:  [−]  1 2 3  [+]
 
-private struct PresetBar: View {
+private struct SceneBar: View {
     @EnvironmentObject private var store: Store
     @Namespace private var ns
+    @State private var confirmRemove = false
 
     var body: some View {
         GlassEffectContainer(spacing: 8) {
             HStack(spacing: 8) {
-                ForEach(0..<Store.presetCount, id: \.self) { i in
-                    let selected = store.selected == i
-                    let empty = store.presets[i].actions.isEmpty
-                    Button {
-                        withAnimation(.snappy) { store.selected = i }
-                    } label: {
-                        Text("\(i + 1)")
-                            .font(.headline.weight(selected ? .bold : .medium))
-                            .foregroundStyle(.white.opacity(selected ? 1 : (empty ? 0.35 : 0.7)))
-                            .frame(width: 56, height: 44)
-                            .contentShape(Rectangle())
+                circleButton("minus", label: "Remove scene", enabled: store.presets.count > 1) { confirmRemove = true }
+                    .confirmationDialog("Remove scene \(store.selected + 1)?", isPresented: $confirmRemove,
+                                        titleVisibility: .visible) {
+                        Button("Remove", role: .destructive) { withAnimation(.snappy) { store.removeActiveScene() } }
                     }
-                    .buttonStyle(.plain)
-                    .glassEffect(selected ? .regular.tint(.white.opacity(0.22)).interactive() : .regular.interactive(),
-                                 in: .capsule)
-                    .glassEffectID(i, in: ns)
-                    .contextMenu {
-                        Button("Clear", systemImage: "trash", role: .destructive) { store.clearPreset(i) }
-                            .disabled(empty)
+
+                ScrollViewReader { proxy in
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(store.presets.indices, id: \.self) { i in
+                                scene(i).id(i)
+                            }
+                        }
+                        .padding(.horizontal, 2)
                     }
-                    .sensoryFeedback(.selection, trigger: selected)
-                    .accessibilityLabel("Preset \(i + 1)\(empty ? ", empty" : "")")
+                    .scrollClipDisabled()
+                    .onChange(of: store.selected) { withAnimation { proxy.scrollTo(store.selected, anchor: .center) } }
+                }
+                .frame(height: 44)
+                .fixedSize(horizontal: store.presets.count <= 4, vertical: false)
+
+                circleButton("plus", label: "New scene", enabled: store.presets.count < Store.maxScenes) {
+                    withAnimation(.snappy) { store.addScene() }
                 }
             }
         }
+    }
+
+    private func scene(_ i: Int) -> some View {
+        let selected = store.selected == i
+        return Button {
+            withAnimation(.snappy) { store.selected = i }
+        } label: {
+            Text("\(i + 1)")
+                .font(.headline.weight(selected ? .bold : .medium))
+                .foregroundStyle(.white.opacity(selected ? 1 : 0.6))
+                .frame(width: 52, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .glassEffect(selected ? .regular.tint(.white.opacity(0.22)).interactive() : .regular.interactive(), in: .capsule)
+        .glassEffectID(i, in: ns)
+        .sensoryFeedback(.selection, trigger: selected)
+        .accessibilityLabel("Scene \(i + 1)")
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func circleButton(_ symbol: String, label: String, enabled: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 16, weight: .bold))
+                .foregroundStyle(.white.opacity(enabled ? 0.9 : 0.3))
+                .frame(width: 44, height: 44)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .glassEffect(.regular.interactive(), in: .circle)
+        .accessibilityLabel(label)
     }
 }

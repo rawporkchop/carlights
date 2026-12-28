@@ -211,14 +211,22 @@ open CarLights.xcodeproj
 
 **The screen:**
 - **Header:** a glass power button switches between auto (follow the actions)
-  and off.
+  and off. While the board can't be reached (it's asleep, or out of range), the
+  button shows a moon and can't be pressed.
 - **Car:** a top-down car whose doors swing open, with a lock state beside each
   door and the power mode below.
-- **Action stack:** glass cards, highest priority at the top. Long-press a card
-  to drag it. Tap a card to edit its trigger, colour wheel, brightness, white,
-  in-delay, out-delay and fade. The ⋯ menu duplicates or deletes it.
-- **Presets:** four glass preset slots along the bottom, which start out empty.
-  Long-press a slot to clear it.
+- **Action stack:** the car and the stack scroll together. The cards are glass,
+  highest priority at the top.
+  - Long-press a card to drag it.
+  - Tap a card to edit its trigger, colour wheel, brightness, white, in-delay,
+    out-delay and fade.
+  - The ⋯ menu duplicates or deletes it.
+  - **Clear all**, at the top right of the stack, empties the scene after a
+    confirmation.
+- **Scenes:** a glass scene bar along the bottom, `− 1 2 … +`. It starts with
+  one scene.
+  - **+** adds a copy of the active scene.
+  - **−** removes the active scene after a confirmation.
 - **Background:** follows the colour the LEDs are showing, dimmed.
 
 **Syncing:**
@@ -227,8 +235,9 @@ open CarLights.xcodeproj
   reconnect.
 - The card the board is currently showing gets a glowing outline.
 
-**Demo mode:** launching with `-demo` (or `-demo -expand`) fakes a board and
-fills in sample actions, for simulator screenshots.
+**Demo mode:** for simulator screenshots, launching with `-demo` fakes a board
+and fills in sample actions. Add `-expand` to open the first card, or `-asleep`
+to show an unreachable board.
 
 **TestFlight** (team 7Q2UN5YS5T, bundle ID `com.rawporkchop.carlights`):
 1. In App Store Connect, go to My Apps → + → New App: iOS, bundle ID

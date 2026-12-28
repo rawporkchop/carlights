@@ -10,7 +10,7 @@ struct CarView: View {
         GeometryReader { geo in
             let bw = min(geo.size.width - 64, 320)
             let bh = bw * 0.42
-            let body = CGRect(x: (geo.size.width - bw) / 2, y: geo.size.height * 0.42 - bh / 2, width: bw, height: bh)
+            let body = CGRect(x: (geo.size.width - bw) / 2, y: geo.size.height * 0.5 - bh / 2, width: bw, height: bh)
             ZStack {
                 if let glow {
                     Ellipse()
@@ -75,16 +75,13 @@ struct CarView: View {
 
     @ViewBuilder
     private var badges: some View {
-        if let status {
+        if let status, status.powerLabel != nil || status.armed {
             HStack(spacing: 8) {
                 if let power = status.powerLabel {
                     Label(power, systemImage: "bolt.fill")
                 }
                 if status.armed {
                     Image(systemName: "shield.lefthalf.filled")
-                }
-                if !status.canAlive {
-                    Image(systemName: "moon.zzz.fill")
                 }
             }
             .font(.caption.weight(.semibold))

@@ -16,9 +16,11 @@
 // wakes it again. It never sleeps while a computer is on its USB port.
 //
 // BLE (see README.md):
-//   control  (read/write/notify) 1 byte: 0 = off, 1 = auto (follow routines)
-//   routines (write)             upload protocol in routines.h
-//   status   (read/notify)       12 bytes: car state + what the LEDs show
+// The board is the source of truth for every scene, the active scene and the
+// mode; phones download them on connect and upload their edits.
+//   control (read/write/notify)  2 bytes: mode (0 off, 1 auto), active scene
+//   scenes  (write/notify)       chunked upload/download, see scenes.h
+//   status  (read/notify)        13 bytes: car state + what the LEDs show
 //   info     (read)              firmware name, version, pins
 //
 // USB serial (115200, type "help") for bench tests, including "sim" to fake
@@ -37,9 +39,10 @@
 
 #include "carstate.h"
 #include "routines.h"
+#include "scenes.h"
 
 #define FW_NAME    "CarLights"
-#define FW_VERSION "0.3.0"
+#define FW_VERSION "0.4.0"
 
 // ---------------------------------------------------------------- hardware --
 static const uint8_t CH_PINS[4] = {10, 7, 20, 6};  // R, G, B, W
@@ -65,7 +68,7 @@ static const uint64_t STUCK_RETRY_SLEEP_US = 60ULL * 1000000ULL;
 // -------------------------------------------------------------------- BLE --
 #define SERVICE_UUID  "a919c11d-90bb-4000-b145-6d0291ecd904"
 #define CONTROL_UUID  "77628690-0961-4c2b-8ab8-d1d1d256ae35"
-#define ROUTINES_UUID "1d2c7693-abff-41ec-9d0e-06bdb6e7ba12"
+#define SCENES_UUID   "b5a65667-b8ed-487c-acd6-4317007ff3f6"
 #define STATUS_UUID   "8a2892eb-2905-4630-b61d-60323a45e787"
 #define INFO_UUID     "db9d36d9-f57d-43c0-b5bd-8bffecb8ecc5"
 
@@ -75,7 +78,12 @@ static const int SHOWN_FORCE = -2;  // forces the output to be re-applied
 static const uint32_t STATUS_MIN_INTERVAL_MS = 100;
 
 static Mode mode = MODE_AUTO;
-static routines::Stack stack;
+static routines::Stack stack;  // the active scene's routines
+static uint8_t sceneDoc[scenes::MAX_DOC];
+static size_t sceneDocLen = 0;
+static scenes::Index sceneIx;
+static uint8_t activeScene = 0;
+static scenes::Upload upload;
 static int shownIdx = SHOWN_FORCE;  // routine currently on the LEDs, -1 = none
 static routines::Look shownLook = {{0, 0, 0, 0}, 0};
 
@@ -89,7 +97,7 @@ static bool testRunning = false;
 static Preferences prefs;
 
 static BLEServer *server;
-static BLECharacteristic *controlChar, *statusChar;
+static BLECharacteristic *controlChar, *scenesChar, *statusChar;
 static volatile bool bleConnected = false;
 static volatile bool needAdvertise = false;
 static volatile bool bleActivity = false;
@@ -103,9 +111,9 @@ static uint32_t lastFrameMs = 0;
 
 // BLE writes arrive on the BLE host task; loop() handles them in order.
 struct BleMsg {
-  uint8_t kind;  // 0 = control, 1 = routines
+  uint8_t kind;  // 0 = control, 1 = scenes
   uint8_t len;
-  uint8_t data[20];
+  uint8_t data[200];
 };
 static QueueHandle_t bleQueue;
 
@@ -161,35 +169,62 @@ static void serviceRoutines() {
   shownIdx = idx;
 }
 
-static void saveRoutines() {
-  uint8_t buf[routines::Stack::MAX_SERIALIZED];
-  size_t n = stack.serialize(buf);
-  prefs.putBytes("routines", buf, n);
+static void activateScene() {
+  if (activeScene >= sceneIx.count) activeScene = 0;
+  stack.deserialize(sceneDoc + sceneIx.offset[activeScene], sceneIx.length[activeScene], millis());
+  shownIdx = SHOWN_FORCE;
 }
 
-static void loadRoutines() {
-  uint8_t buf[routines::Stack::MAX_SERIALIZED];
-  size_t n = prefs.getBytesLength("routines");
-  if (n && n <= sizeof(buf) && prefs.getBytes("routines", buf, n) == n && stack.deserialize(buf, n, millis())) {
-    Serial.printf("routines: %u loaded\n", stack.count());
+static void publishControl(bool notify) {
+  uint8_t v[2] = {mode, activeScene};
+  controlChar->setValue(v, 2);
+  if (notify && bleConnected) controlChar->notify();
+}
+
+static void loadScenes() {
+  size_t n = prefs.getBytesLength("scenes");
+  if (n && n <= sizeof(sceneDoc) && prefs.getBytes("scenes", sceneDoc, n) == n && scenes::parse(sceneDoc, n, sceneIx)) {
+    sceneDocLen = n;
   } else {
-    Serial.println("routines: none saved");
+    // 0.3.x kept a single routine stack: it becomes scene 1.
+    uint8_t old[routines::Stack::MAX_SERIALIZED];
+    size_t m = prefs.getBytesLength("routines");
+    if (m && m <= sizeof(old) && prefs.getBytes("routines", old, m) == m) {
+      sceneDocLen = scenes::singleScene(old, m, sceneDoc);
+    } else {
+      sceneDoc[0] = scenes::VERSION; sceneDoc[1] = 1; sceneDoc[2] = 0;  // one empty scene
+      sceneDocLen = 3;
+    }
+    if (!scenes::parse(sceneDoc, sceneDocLen, sceneIx)) {
+      sceneDoc[0] = scenes::VERSION; sceneDoc[1] = 1; sceneDoc[2] = 0;
+      sceneDocLen = 3;
+      scenes::parse(sceneDoc, sceneDocLen, sceneIx);
+    }
   }
   uint8_t m = prefs.getUChar("mode", MODE_AUTO);
   mode = m == MODE_OFF ? MODE_OFF : MODE_AUTO;
+  activeScene = prefs.getUChar("active", 0);
+  activateScene();
+  Serial.printf("scenes: %u (%u bytes), active %u with %u routines\n", sceneIx.count, (unsigned)sceneDocLen,
+                activeScene + 1, stack.count());
 }
 
-static void setMode(Mode m) {
-  if (m == mode) return;
+static void setControl(Mode m, uint8_t scene, bool notify) {
+  if (scene >= sceneIx.count) scene = sceneIx.count - 1;
+  bool sceneChanged = scene != activeScene;
+  if (m != mode) prefs.putUChar("mode", m);
+  if (sceneChanged) prefs.putUChar("active", scene);
   mode = m;
-  prefs.putUChar("mode", mode);
-  uint8_t v = mode;
-  controlChar->setValue(&v, 1);
-  if (bleConnected) controlChar->notify();
+  activeScene = scene;
+  if (sceneChanged) activateScene();
+  publishControl(notify);
 }
+
+static void setMode(Mode m) { setControl(m, activeScene, true); }
 
 static void printRoutines() {
-  Serial.printf("mode=%s, %u routines, showing %d\n", mode == MODE_AUTO ? "auto" : "off", stack.count(), shownIdx);
+  Serial.printf("mode=%s, scene %u of %u, %u routines, showing %d\n", mode == MODE_AUTO ? "auto" : "off",
+                activeScene + 1, sceneIx.count, stack.count(), shownIdx);
   for (uint8_t i = 0; i < stack.count(); i++) {
     const routines::Routine &r = stack.at(i);
     Serial.printf("  %u%s src=%u state=%u rgbw=%u,%u,%u,%u bri=%u in=%u out=%u fade=%u%s\n", i,
@@ -203,7 +238,8 @@ static void printRoutines() {
 // [2] doors open: bits0-3 driver,pass,RL,RR; bits4-7 known
 // [3] doors unlocked: same layout  [4] security (0xFF unknown)
 // [5] routine shown (0xFF none)  [6] mode  [7..10] R G B W  [11] brightness
-static const size_t STATUS_LEN = 12;
+// [12] active scene
+static const size_t STATUS_LEN = 13;
 
 static void buildStatus(uint8_t *b) {
   b[0] = (canRunning && carState.frames && millis() - lastFrameMs < 2000) ? 0x01 : 0x00;
@@ -218,6 +254,7 @@ static void buildStatus(uint8_t *b) {
   b[6] = mode;
   memcpy(b + 7, shownLook.rgbw, 4);
   b[11] = shownLook.brightness;
+  b[12] = activeScene;
 }
 
 static void serviceStatus() {
@@ -267,20 +304,38 @@ static void serviceBle() {
       continue;
     }
     if (m.kind == 0) {
-      if (m.len == 1 && m.data[0] <= MODE_AUTO) {
-        setMode((Mode)m.data[0]);
-        Serial.printf("ble: mode %s\n", mode == MODE_AUTO ? "auto" : "off");
+      if (m.len == 2 && m.data[0] <= MODE_AUTO && m.data[1] < sceneIx.count) {
+        setControl((Mode)m.data[0], m.data[1], false);
+        Serial.printf("ble: mode %s, scene %u\n", mode == MODE_AUTO ? "auto" : "off", activeScene + 1);
       } else {
         Serial.println("ble: bad control write");
+        publishControl(true);  // tell the phone what is really set
+      }
+    } else if (m.len >= 1 && m.data[0] == 0x10) {
+      uint8_t out[200];
+      size_t n = scenes::downloadChunk(sceneDoc, sceneDocLen, m.data, m.len, out, sizeof(out));
+      if (n) {
+        scenesChar->setValue(out, n);
+        if (bleConnected) scenesChar->notify();
+      } else {
+        Serial.println("ble: bad download request");
       }
     } else {
-      routines::Stack::Result r = stack.message(m.data, m.len, millis());
-      if (r == routines::Stack::COMMITTED) {
-        saveRoutines();
-        shownIdx = SHOWN_FORCE;
-        Serial.printf("ble: %u routines received\n", stack.count());
-      } else if (r == routines::Stack::ERROR) {
-        Serial.printf("ble: bad routines message (op 0x%02X, %u bytes)\n", m.len ? m.data[0] : 0, m.len);
+      scenes::Upload::Result r = upload.message(m.data, m.len);
+      if (r == scenes::Upload::COMMITTED) {
+        memcpy(sceneDoc, upload.doc(), upload.size());
+        sceneDocLen = upload.size();
+        sceneIx = upload.index();
+        prefs.putBytes("scenes", sceneDoc, sceneDocLen);
+        if (activeScene >= sceneIx.count) {
+          activeScene = sceneIx.count - 1;
+          prefs.putUChar("active", activeScene);
+          publishControl(false);
+        }
+        activateScene();
+        Serial.printf("ble: %u scenes received (%u bytes)\n", sceneIx.count, (unsigned)sceneDocLen);
+      } else if (r == scenes::Upload::ERROR) {
+        Serial.printf("ble: bad scenes message (op 0x%02X, %u bytes)\n", m.len ? m.data[0] : 0, m.len);
       }
     }
   }
@@ -296,11 +351,10 @@ static void setupBle() {
   controlChar = svc->createCharacteristic(
       CONTROL_UUID, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_NOTIFY);
   controlChar->setCallbacks(new QueueCallbacks(0));
-  uint8_t v = mode;
-  controlChar->setValue(&v, 1);
+  publishControl(false);
 
-  BLECharacteristic *rc = svc->createCharacteristic(ROUTINES_UUID, BLECharacteristic::PROPERTY_WRITE);
-  rc->setCallbacks(new QueueCallbacks(1));
+  scenesChar = svc->createCharacteristic(SCENES_UUID, BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_NOTIFY);
+  scenesChar->setCallbacks(new QueueCallbacks(1));
 
   statusChar = svc->createCharacteristic(STATUS_UUID, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
   uint8_t st[STATUS_LEN];
@@ -605,7 +659,7 @@ void setup() {
   lastActivityMs = millis();
 
   prefs.begin("carlights", false);
-  loadRoutines();
+  loadScenes();
   setupBle();
 }
 

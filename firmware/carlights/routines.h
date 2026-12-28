@@ -8,7 +8,8 @@
 // itself stops at the first active routine.
 //
 // The phone app does all the authoring (colour wheel -> RGBW bytes, seconds ->
-// ms) and sends finished routines; this file only evaluates them.
+// ms); this file only evaluates them. Scenes (one stack each) and their
+// transfer are in scenes.h.
 //
 // Plain C++ (no Arduino), so firmware/test/ can exercise it on the Mac.
 #pragma once
@@ -177,41 +178,6 @@ class Stack {
   uint8_t count() const { return count_; }
   const Routine &at(uint8_t i) const { return items_[i]; }
 
-  // Upload protocol (each message is one BLE write):
-  //   0x01 n            begin: n routines follow (n <= MAX_ROUTINES)
-  //   0x02 i <14 bytes> routine i
-  //   0x03              commit: replace the live stack (only if all n arrived)
-  enum Result { OK, COMMITTED, ERROR };
-
-  Result message(const uint8_t *m, size_t len, uint32_t nowMs) {
-    if (len < 1) return ERROR;
-    switch (m[0]) {
-      case 0x01:
-        if (len != 2 || m[1] > MAX_ROUTINES) return ERROR;
-        stagedCount_ = m[1];
-        stagedMask_ = 0;
-        staging_ = true;
-        return OK;
-      case 0x02:
-        if (!staging_ || len != 2 + ROUTINE_WIRE_LEN || m[1] >= stagedCount_) return ERROR;
-        if (!staged_[m[1]].decode(m + 2)) return ERROR;
-        stagedMask_ |= 1u << m[1];
-        return OK;
-      case 0x03: {
-        uint32_t want = stagedCount_ ? ((1u << stagedCount_) - 1) : 0;
-        if (len != 1 || !staging_ || stagedMask_ != want) return ERROR;
-        for (uint8_t i = 0; i < stagedCount_; i++) {
-          items_[i] = staged_[i];
-          items_[i].reset(nowMs);
-        }
-        count_ = stagedCount_;
-        staging_ = false;
-        return COMMITTED;
-      }
-    }
-    return ERROR;
-  }
-
   // Flat form for flash: [count] + count * 14 bytes.
   size_t serialize(uint8_t *out) const {
     out[0] = count_;
@@ -236,10 +202,7 @@ class Stack {
 
  private:
   Routine items_[MAX_ROUTINES];
-  Routine staged_[MAX_ROUTINES];
-  uint8_t count_ = 0, stagedCount_ = 0;
-  uint32_t stagedMask_ = 0;
-  bool staging_ = false;
+  uint8_t count_ = 0;
 };
 
 }  // namespace routines

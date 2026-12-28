@@ -14,12 +14,18 @@ struct CarLightsApp: App {
                 .environmentObject(ble)
                 .preferredColorScheme(.dark)
                 .onAppear {
-                    ble.setMode(auto: store.autoMode)
-                    ble.setRoutines(store.actions)
+                    // The board is the source of truth: whatever it reports replaces the local copy.
+                    ble.onBoardState = { [store] presets, selected, autoMode in
+                        store.applyBoard(presets: presets, selected: selected, autoMode: autoMode)
+                    }
                 }
-                .onChange(of: store.presets) { ble.setRoutines(store.actions) }
-                .onChange(of: store.selected) { ble.setRoutines(store.actions) }
-                .onChange(of: store.autoMode) { ble.setMode(auto: store.autoMode) }
+                .onChange(of: store.presets) { sync() }
+                .onChange(of: store.selected) { sync() }
+                .onChange(of: store.autoMode) { sync() }
         }
+    }
+
+    private func sync() {
+        ble.sync(presets: store.presets, selected: store.selected, autoMode: store.autoMode)
     }
 }

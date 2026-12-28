@@ -101,6 +101,37 @@ struct Action: Codable, Identifiable, Equatable {
 
     var swatch: Color { ledColor(r: rgb.r, g: rgb.g, b: rgb.b, w: white, brightness: 1) }
 
+    init(trigger: Trigger = .anyDoor, state: TriggerState = .open, hue: Double = 0.08, saturation: Double = 0.65,
+         white: Double = 0, brightness: Double = 0.8, inDelay: Double = 0, outDelay: Double = 2, fade: Double = 0.5) {
+        self.trigger = trigger; self.state = state; self.hue = hue; self.saturation = saturation
+        self.white = white; self.brightness = brightness
+        self.inDelay = inDelay; self.outDelay = outDelay; self.fade = fade
+    }
+
+    /// From the board's 14-byte routine (inverse of `wire`).
+    init?(wire b: ArraySlice<UInt8>) {
+        let b = Array(b)
+        guard b.count == 14, let t = Trigger.allCases.first(where: { $0.wire == b[0] }) else { return nil }
+        trigger = t
+        if !t.states.isEmpty {
+            guard let st = t.states.first(where: { $0.wire == b[1] }) else { return nil }
+            state = st
+        }
+        let r = Double(b[2]) / 255, g = Double(b[3]) / 255, bl = Double(b[4]) / 255
+        let mx = max(r, g, bl), mn = min(r, g, bl), d = mx - mn
+        saturation = mx > 0 ? d / mx : 0
+        if d == 0 { hue = 0 }
+        else if mx == r { hue = ((g - bl) / d).truncatingRemainder(dividingBy: 6) / 6 }
+        else if mx == g { hue = ((bl - r) / d + 2) / 6 }
+        else { hue = ((r - g) / d + 4) / 6 }
+        if hue < 0 { hue += 1 }
+        white = Double(b[5]) / 255
+        brightness = Double(b[6]) / 255
+        inDelay = Double(UInt16(b[7]) | UInt16(b[8]) << 8) / 1000
+        outDelay = Double(UInt16(b[9]) | UInt16(b[10]) << 8) / 1000
+        fade = Double(UInt16(b[11]) | UInt16(b[12]) << 8) / 1000
+    }
+
     func duplicated() -> Action {
         var a = self
         a.id = UUID()
@@ -140,6 +171,39 @@ func ledColor(r: Double, g: Double, b: Double, w: Double, brightness: Double) ->
 struct Preset: Codable, Identifiable, Equatable {
     var id = UUID()
     var actions: [Action] = []
+}
+
+/// The board's scene document (firmware scenes.h):
+/// [version 1][n scenes] then per scene [k] + k * 14-byte routines.
+enum SceneDoc {
+    static func encode(_ presets: [Preset]) -> Data {
+        var d: [UInt8] = [1, UInt8(presets.count)]
+        for p in presets {
+            d.append(UInt8(p.actions.count))
+            for a in p.actions { d += a.wire }
+        }
+        return Data(d)
+    }
+
+    static func decode(_ data: Data) -> [Preset]? {
+        let d = [UInt8](data)
+        guard d.count >= 2, d[0] == 1, d[1] >= 1 else { return nil }
+        var i = 2
+        var out: [Preset] = []
+        for _ in 0..<d[1] {
+            guard i < d.count else { return nil }
+            let k = Int(d[i]); i += 1
+            guard i + k * 14 <= d.count else { return nil }
+            var actions: [Action] = []
+            for r in 0..<k {
+                guard let a = Action(wire: d[(i + r * 14)..<(i + r * 14 + 14)]) else { return nil }
+                actions.append(a)
+            }
+            i += k * 14
+            out.append(Preset(actions: actions))
+        }
+        return i == d.count ? out : nil
+    }
 }
 
 final class Store: ObservableObject {
@@ -204,6 +268,23 @@ final class Store: ObservableObject {
 
     func clearActions() { actions = [] }
 
+    /// Replaces everything with what the board holds (it is the source of truth).
+    func applyBoard(presets newPresets: [Preset]?, selected newSelected: Int?, autoMode newAuto: Bool?) {
+        if let newPresets, !newPresets.isEmpty, SceneDoc.encode(newPresets) != SceneDoc.encode(presets) {
+            presets = newPresets
+        }
+        if let newSelected { selected = min(max(newSelected, 0), presets.count - 1) }
+        if let newAuto, newAuto != autoMode { autoMode = newAuto }
+        if selected >= presets.count { selected = presets.count - 1 }
+    }
+
+    /// Skeleton stand-ins when nothing has been downloaded yet.
+    static let placeholderActions: [Action] = [
+        Action(trigger: .anyDoor, state: .open),
+        Action(trigger: .driverDoor, state: .unlocked),
+        Action(trigger: .power, state: .running),
+    ]
+
     /// New scene = copy of the active one, appended and selected.
     func addScene() {
         guard presets.count < Self.maxScenes else { return }
@@ -247,7 +328,7 @@ struct CarStatus: Equatable {
 
     init?(data: Data) {
         let d = [UInt8](data)
-        guard d.count == 12 else { return nil }
+        guard d.count >= 12 else { return nil }
         canAlive = d[0] & 1 != 0
         power = d[1] == 0xFF ? nil : d[1]
         for i in 0..<4 {

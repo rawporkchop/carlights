@@ -126,17 +126,22 @@ upload again.
 - `info` shows the firmware version and pin map.
 - `sleep` forces deep sleep; `autosleep on|off` turns automatic sleep on or off.
 
-## Routines and BLE protocol
+## Routines, scenes and BLE protocol
 
-The app authors a **routine stack**, and the board evaluates it on its own
-against the car's CAN data, so it works with no phone nearby.
+The board is the **source of truth**. It stores every scene, which scene is
+active, and the mode. Phones download all of it when they connect and upload
+only what you change. The board evaluates the active scene's routines by
+itself against the car's CAN data, so it works with no phone nearby.
+
+**Routines:**
 - **A routine** reads "while <trigger> is <state>, show <R G B W at
   brightness>". It has an in-delay (how long the condition must hold first), an
   out-delay (how long it stays after the condition stops) and a fade time.
 - **Priority:** each loop the board ticks every routine's timers, then walks
   the stack from the top and shows the first active routine, skipping the rest.
 - **No active routine:** the strip fades to off.
-- **Code:** see `firmware/carlights/routines.h`, with host tests in
+- **Code:** `firmware/carlights/routines.h` (routines) and
+  `firmware/carlights/scenes.h` (scenes and transfer), with host tests in
   `firmware/test/routines_test.cpp`.
 
 | Trigger (source byte) | States (state byte) |
@@ -149,30 +154,40 @@ against the car's CAN data, so it works with no phone nearby.
 For "any door", open and unlocked mean at least one door. Closed and locked
 mean all four (and all four known). Car data that isn't known yet never matches.
 
-The board advertises as `CarLights` with the service
+**Bluetooth:** the board advertises as `CarLights` with the service
 `a919c11d-90bb-4000-b145-6d0291ecd904`.
 
 | Characteristic | UUID | Format |
 |---|---|---|
-| control | `77628690-0961-4c2b-8ab8-d1d1d256ae35` | read, write, notify; 1 byte: 0 = off, 1 = auto |
-| routines | `1d2c7693-abff-41ec-9d0e-06bdb6e7ba12` | write with response; see below |
-| status | `8a2892eb-2905-4630-b61d-60323a45e787` | read, notify; 12 bytes, see below |
+| control | `77628690-0961-4c2b-8ab8-d1d1d256ae35` | read, write, notify; 2 bytes: mode (0 off, 1 auto), active scene (0-based) |
+| scenes | `b5a65667-b8ed-487c-acd6-4317007ff3f6` | write with response, notify; chunked transfer, see below |
+| status | `8a2892eb-2905-4630-b61d-60323a45e787` | read, notify; 13 bytes, see below |
 | info | `db9d36d9-f57d-43c0-b5bd-8bffecb8ecc5` | read; firmware name, version, pins |
 
-**Routines upload.** Each item below is one write:
-1. `01 n`: begin; n routines follow (at most 16).
-2. `02 i` + 14 bytes: routine i, encoded as:
-   - source, state
-   - R, G, B, W
-   - brightness
-   - in-delay ms, out-delay ms, fade ms (each u16, little-endian)
-   - flags (bit 0 = enabled)
+**Scene document:**
+- Byte 0: version (1).
+- Byte 1: number of scenes, n (1–9).
+- Then n scenes, each one byte k (0–16) followed by k 14-byte routines, encoded
+  as:
+  - source, state
+  - R, G, B, W
+  - brightness
+  - in-delay ms, out-delay ms, fade ms (each u16, little-endian)
+  - flags (bit 0 = enabled)
+
+**Upload** (phone to board), one write each:
+1. `01 len16`: begin.
+2. `02 off16 data…`: a chunk. Chunks must arrive in order.
 3. `03`: commit.
 
-The live stack is replaced, and saved to flash, only when all n routines
-arrived. Any bad message leaves the old stack running.
+The board validates the whole document, saves it and activates it. Any bad
+message leaves the old document in place.
 
-**Status** (12 bytes, notified at most 10 times a second, and only on change):
+**Download** (board to phone): the phone writes `10 off16 max8`, and the board
+notifies `11 total16 off16 data…`, at most `max` bytes. Repeat until
+`off + len = total`.
+
+**Status** (13 bytes, notified at most 10 times a second, and only on change):
 
 | Byte | Contents |
 |---|---|
@@ -185,6 +200,10 @@ arrived. Any bad message leaves the old stack running.
 | 6 | mode |
 | 7–10 | R, G, B, W shown |
 | 11 | brightness shown |
+| 12 | active scene |
+
+**Upgrading from 0.3.x:** firmware 0.4.0 turns the single routine stack saved
+by 0.3.x into scene 1.
 
 There is no pairing yet, so anyone nearby running a BLE app could change the
 lights.
@@ -230,14 +249,18 @@ open CarLights.xcodeproj
 - **Background:** follows the colour the LEDs are showing, dimmed.
 
 **Syncing:**
-- The app is the source of truth. It uploads the selected preset's stack and
-  the mode on every change (0.3 s after you stop editing) and on every
-  reconnect.
+- On connect, the app downloads everything from the board. Until that finishes,
+  the stack shows a skeleton of the last-known scenes with a shimmer, adapted
+  from LIMIT/DAW's `ShimmerSweepOverlay`.
+- While the board is asleep or out of reach, it shows the skeleton without the
+  shimmer, and nothing can be edited.
+- Once synced, edits upload 0.3 s after you stop. Only the parts that changed
+  are sent: the scenes and/or the control.
 - The card the board is currently showing gets a glowing outline.
 
 **Demo mode:** for simulator screenshots, launching with `-demo` fakes a board
-and fills in sample actions. Add `-expand` to open the first card, `-animdemo` to open and close it in a loop, or `-asleep`
-to show an unreachable board.
+and fills in sample actions. Add `-expand` to open the first card, `-animdemo` to open and close it in a loop, `-asleep` to
+show an unreachable board, or `-loading` to show the shimmering skeleton.
 
 **TestFlight** (team 7Q2UN5YS5T, bundle ID `com.rawporkchop.carlights`):
 1. In App Store Connect, go to My Apps → + → New App: iOS, bundle ID

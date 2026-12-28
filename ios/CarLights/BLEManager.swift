@@ -1,62 +1,75 @@
 import CoreBluetooth
 import Foundation
 
-/// Finds the CarLights board, keeps reconnecting, uploads the routine stack
-/// and mode, and publishes the board's live car status.
+/// Talks to the CarLights board. The board is the source of truth: on every
+/// connect the app downloads all scenes, the active scene and the mode, and
+/// afterwards uploads only real changes made in the app.
 final class BLEManager: NSObject, ObservableObject {
     static let serviceUUID = CBUUID(string: "A919C11D-90BB-4000-B145-6D0291ECD904")
     static let controlUUID = CBUUID(string: "77628690-0961-4C2B-8AB8-D1D1D256AE35")
-    static let routinesUUID = CBUUID(string: "1D2C7693-ABFF-41EC-9D0E-06BDB6E7BA12")
+    static let scenesUUID = CBUUID(string: "B5A65667-B8ED-487C-ACD6-4317007FF3F6")
     static let statusUUID = CBUUID(string: "8A2892EB-2905-4630-B61D-60323A45E787")
     static let infoUUID = CBUUID(string: "DB9D36D9-F57D-43C0-B5BD-8BFFECB8ECC5")
 
     enum Link: Equatable { case off, searching, connecting, connected }
 
     @Published private(set) var link: Link = .searching
+    /// True once the board's scenes and control have been downloaded; edits
+    /// are only possible (and only sent) while synced.
+    @Published private(set) var synced = false
     @Published private(set) var status: CarStatus?
     @Published private(set) var firmwareInfo: String?
+
+    /// Called with what the board holds (after a download, or when the board
+    /// reports a control change). Any of the values may be nil.
+    var onBoardState: ((_ presets: [Preset]?, _ selected: Int?, _ autoMode: Bool?) -> Void)?
 
     private var central: CBCentralManager?
     private var peripheral: CBPeripheral?
     private var controlChar: CBCharacteristic?
-    private var routinesChar: CBCharacteristic?
+    private var scenesChar: CBCharacteristic?
     private let savedKey = "rememberedPeripheral.v2"
 
-    private var desiredRoutines: [Action] = []
-    private var desiredAuto = true
-    private var writeQueue: [Data] = []
+    // What the board holds, as last confirmed.
+    private var boardDoc: Data?
+    private var boardControl: [UInt8]?
+    private var gotControl = false
+    // Download in progress.
+    private var download = Data()
+    private var downloading = false
+    // Upload queue: (characteristic, value) written one at a time with response.
+    private var queue: [(CBCharacteristic, Data)] = []
     private var writing = false
-    private var pushAgain = false
-    private var pushWork: DispatchWorkItem?
+    private var pending: (doc: Data, control: [UInt8])?
+    private var syncWork: DispatchWorkItem?
 
     init(demo: Bool = false) {
         super.init()
         if demo {
-            let asleep = ProcessInfo.processInfo.arguments.contains("-asleep")
-            link = asleep ? .connecting : .connected
-            status = asleep ? nil : .demo
+            let args = ProcessInfo.processInfo.arguments
+            if args.contains("-asleep") {
+                link = .connecting
+            } else if args.contains("-loading") {
+                link = .connected
+            } else {
+                link = .connected
+                synced = true
+                status = .demo
+            }
         } else {
             central = CBCentralManager(delegate: self, queue: .main)
         }
     }
 
-    var isReady: Bool { controlChar != nil && routinesChar != nil }
-
     // MARK: - App → board
 
-    func setRoutines(_ actions: [Action]) {
-        desiredRoutines = actions
-        pushWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.pushRoutines() }
-        pushWork = work
+    /// Call on every edit; uploads 0.3 s after the last one, only what differs.
+    func sync(presets: [Preset], selected: Int, autoMode: Bool) {
+        pending = (SceneDoc.encode(presets), [autoMode ? 1 : 0, UInt8(selected)])
+        syncWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.flushSync() }
+        syncWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: work)
-    }
-
-    func setMode(auto: Bool) {
-        desiredAuto = auto
-        if var s = status { s.autoMode = auto; status = s }  // reflect at once
-        guard let p = peripheral, let c = controlChar else { return }
-        p.writeValue(Data([auto ? 1 : 0]), for: c, type: .withResponse)
     }
 
     func forgetDevice() {
@@ -68,31 +81,88 @@ final class BLEManager: NSObject, ObservableObject {
         startConnecting()
     }
 
-    private func pushRoutines() {
-        guard isReady else { return }
-        if writing {
-            pushAgain = true
-            return
+    private func flushSync() {
+        guard synced, let p = pending, let sc = scenesChar, let cc = controlChar, let per = peripheral else { return }
+        if writing { return }  // re-run when the queue drains
+        pending = nil
+        if p.doc != boardDoc {
+            let chunk = min(180, per.maximumWriteValueLength(for: .withoutResponse)) - 3
+            var q: [(CBCharacteristic, Data)] = [(sc, Data([0x01, UInt8(p.doc.count & 0xFF), UInt8(p.doc.count >> 8)]))]
+            var off = 0
+            while off < p.doc.count {
+                let n = min(chunk, p.doc.count - off)
+                q.append((sc, Data([0x02, UInt8(off & 0xFF), UInt8(off >> 8)]) + p.doc.subdata(in: off..<off + n)))
+                off += n
+            }
+            q.append((sc, Data([0x03])))
+            queue += q
+            boardDoc = p.doc
         }
-        var q = [Data([0x01, UInt8(desiredRoutines.count)])]
-        for (i, a) in desiredRoutines.enumerated() { q.append(Data([0x02, UInt8(i)] + a.wire)) }
-        q.append(Data([0x03]))
-        writeQueue = q
-        writing = true
+        if p.control != boardControl {
+            queue.append((cc, Data(p.control)))
+            boardControl = p.control
+        }
         writeNext()
     }
 
     private func writeNext() {
-        guard let p = peripheral, let c = routinesChar else { return }
-        if writeQueue.isEmpty {
+        guard let per = peripheral else { return }
+        if queue.isEmpty {
             writing = false
-            if pushAgain {
-                pushAgain = false
-                pushRoutines()
-            }
+            if pending != nil { flushSync() }
             return
         }
-        p.writeValue(writeQueue.removeFirst(), for: c, type: .withResponse)
+        writing = true
+        let (c, v) = queue.removeFirst()
+        per.writeValue(v, for: c, type: .withResponse)
+    }
+
+    // MARK: - Board → app
+
+    private func requestChunk(offset: Int) {
+        guard let per = peripheral, let sc = scenesChar else { return }
+        let max = UInt8(min(180, per.maximumWriteValueLength(for: .withoutResponse)))
+        per.writeValue(Data([0x10, UInt8(offset & 0xFF), UInt8(offset >> 8), max]), for: sc, type: .withResponse)
+    }
+
+    private func startDownload() {
+        download = Data()
+        downloading = true
+        requestChunk(offset: 0)
+    }
+
+    private func handleChunk(_ v: Data) {
+        let b = [UInt8](v)
+        guard downloading, b.count >= 5, b[0] == 0x11 else { return }
+        let total = Int(b[1]) | Int(b[2]) << 8, off = Int(b[3]) | Int(b[4]) << 8
+        guard off == download.count else { startDownload(); return }  // out of step: start over
+        download.append(contentsOf: b[5...])
+        if download.count < total {
+            requestChunk(offset: download.count)
+            return
+        }
+        downloading = false
+        guard let presets = SceneDoc.decode(download) else { return }
+        boardDoc = download
+        onBoardState?(presets, nil, nil)
+        finishSyncIfReady()
+    }
+
+    private func handleControl(_ v: Data) {
+        let b = [UInt8](v)
+        guard b.count == 2 else { return }
+        boardControl = b
+        gotControl = true
+        onBoardState?(nil, Int(b[1]), b[0] == 1)
+        finishSyncIfReady()
+    }
+
+    private func finishSyncIfReady() {
+        guard !synced, gotControl, boardDoc != nil, !downloading else { return }
+        // Apply the board's scene selection only after its scenes are in.
+        if let c = boardControl { onBoardState?(nil, Int(c[1]), c[0] == 1) }
+        pending = nil
+        synced = true
     }
 
     // MARK: - Connection
@@ -111,17 +181,23 @@ final class BLEManager: NSObject, ObservableObject {
     private func connect(_ p: CBPeripheral) {
         peripheral = p
         p.delegate = self
-        link = .connecting
+        if link != .connected { link = .connecting }
         central?.connect(p)  // pending connect: completes whenever the board shows up
     }
 
     private func resetLink() {
         controlChar = nil
-        routinesChar = nil
-        writeQueue = []
+        scenesChar = nil
+        queue = []
         writing = false
-        pushAgain = false
+        downloading = false
+        download = Data()
+        boardDoc = nil
+        boardControl = nil
+        gotControl = false
+        synced = false
         status = nil
+        link = .connecting
     }
 }
 
@@ -164,29 +240,41 @@ extension BLEManager: CBCentralManagerDelegate {
 extension BLEManager: CBPeripheralDelegate {
     func peripheral(_ p: CBPeripheral, didDiscoverServices error: Error?) {
         guard let svc = p.services?.first(where: { $0.uuid == Self.serviceUUID }) else {
-            central?.cancelPeripheralConnection(p)  // old firmware: no v2 service
+            central?.cancelPeripheralConnection(p)
             return
         }
-        p.discoverCharacteristics([Self.controlUUID, Self.routinesUUID, Self.statusUUID, Self.infoUUID], for: svc)
+        p.discoverCharacteristics([Self.controlUUID, Self.scenesUUID, Self.statusUUID, Self.infoUUID], for: svc)
     }
 
     func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
         for c in service.characteristics ?? [] {
             switch c.uuid {
-            case Self.controlUUID: controlChar = c
-            case Self.routinesUUID: routinesChar = c
+            case Self.controlUUID:
+                controlChar = c
+                p.setNotifyValue(true, for: c)
+                p.readValue(for: c)
+            case Self.scenesUUID:
+                scenesChar = c
+                p.setNotifyValue(true, for: c)
             case Self.statusUUID:
                 p.setNotifyValue(true, for: c)
                 p.readValue(for: c)
-            case Self.infoUUID: p.readValue(for: c)
-            default: break
+            case Self.infoUUID:
+                p.readValue(for: c)
+            default:
+                break
             }
         }
-        guard isReady else { return }
+        guard controlChar != nil, scenesChar != nil else {
+            central?.cancelPeripheralConnection(p)  // firmware without scenes
+            return
+        }
         link = .connected
-        // The app is the source of truth: push the mode and the current stack.
-        setMode(auto: desiredAuto)
-        pushRoutines()
+    }
+
+    func peripheral(_ p: CBPeripheral, didUpdateNotificationStateFor c: CBCharacteristic, error: Error?) {
+        // Ask for the scenes once their notifications (the replies) are on.
+        if c.uuid == Self.scenesUUID, c.isNotifying, !synced, !downloading { startDownload() }
     }
 
     func peripheral(_ p: CBPeripheral, didUpdateValueFor c: CBCharacteristic, error: Error?) {
@@ -194,6 +282,10 @@ extension BLEManager: CBPeripheralDelegate {
         switch c.uuid {
         case Self.statusUUID:
             if let s = CarStatus(data: data) { status = s }
+        case Self.controlUUID:
+            handleControl(data)
+        case Self.scenesUUID:
+            handleChunk(data)
         case Self.infoUUID:
             firmwareInfo = String(data: data, encoding: .utf8)
         default:
@@ -202,11 +294,14 @@ extension BLEManager: CBPeripheralDelegate {
     }
 
     func peripheral(_ p: CBPeripheral, didWriteValueFor c: CBCharacteristic, error: Error?) {
-        guard c.uuid == Self.routinesUUID else { return }
+        if downloading { return }  // download requests: the reply arrives as a notification
         if error != nil {
-            writeQueue = []  // board rejected a message: start the upload over
+            // The board refused part of an upload: resync from the board.
+            queue = []
             writing = false
-            pushRoutines()
+            synced = false
+            boardDoc = nil
+            startDownload()
             return
         }
         writeNext()

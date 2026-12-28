@@ -85,7 +85,7 @@ private struct PowerButton: View {
 
     var body: some View {
         let asleep = ble.link != .connected
-        let on = store.autoMode && !asleep
+        let on = store.autoMode && ble.synced
         Button {
             store.autoMode.toggle()
         } label: {
@@ -96,7 +96,7 @@ private struct PowerButton: View {
                 .frame(width: 52, height: 52)
         }
         .buttonStyle(.plain)
-        .disabled(asleep)
+        .disabled(!ble.synced)
         .glassEffect(on ? .regular.tint(.white.opacity(0.18)).interactive() : .regular.interactive(), in: .circle)
         .sensoryFeedback(.impact(weight: .medium), trigger: store.autoMode)
         .animation(.snappy, value: asleep)
@@ -121,6 +121,50 @@ private struct ActionStack: View {
                     .frame(height: 255)
                     .padding(.horizontal, -4)
 
+                if ble.synced {
+                    liveStack
+                } else {
+                    skeleton
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 12)
+            .animation(.snappy, value: dragging)
+            .animation(.easeInOut(duration: 0.35), value: ble.synced)
+        }
+        .scrollIndicators(.hidden)
+        // A drop outside any card still ends the drag.
+        .onDrop(of: [.text], delegate: EndDrag(dragging: $dragging))
+    }
+
+    /// Last-known scenes while the board is asleep (no shimmer) or still
+    /// sending its scenes (shimmer). Nothing responds to touch.
+    private var skeleton: some View {
+        let cached = store.actions.isEmpty ? Store.placeholderActions : store.actions
+        return VStack(spacing: 12) {
+            HStack {
+                Spacer()
+                Text("Clear all")
+                    .font(.subheadline.weight(.semibold))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .glassEffect(.regular, in: .capsule)
+            }
+            ForEach(cached) { a in
+                ActionCard(action: .constant(a), isActive: false, isExpanded: false,
+                           toggle: {}, duplicate: {}, delete: {})
+            }
+        }
+        .environment(\.showsLoadingShimmer, ble.link == .connected)
+        .redacted(reason: .placeholder)
+        .allowsHitTesting(false)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(ble.link == .connected ? "Loading scenes from the board" : "Board asleep")
+        .transition(.opacity)
+    }
+
+    @ViewBuilder
+    private var liveStack: some View {
                 HStack {
                     Spacer()
                     Button("Clear all", role: .destructive) { confirmClear = true }
@@ -175,14 +219,6 @@ private struct ActionStack: View {
                     .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 22))
                     .accessibilityLabel("Add action")
                 }
-            }
-            .padding(.horizontal, 16)
-            .padding(.bottom, 12)
-            .animation(.snappy, value: dragging)
-        }
-        .scrollIndicators(.hidden)
-        // A drop outside any card still ends the drag.
-        .onDrop(of: [.text], delegate: EndDrag(dragging: $dragging))
     }
 }
 
@@ -225,7 +261,15 @@ private struct SceneBar: View {
     @Namespace private var ns
     @State private var confirmRemove = false
 
+    @EnvironmentObject private var ble: BLEManager
+
     var body: some View {
+        bar
+            .redacted(reason: ble.synced ? [] : .placeholder)
+            .allowsHitTesting(ble.synced)
+    }
+
+    private var bar: some View {
         GlassEffectContainer(spacing: 8) {
             HStack(spacing: 8) {
                 circleButton("minus", label: "Remove scene", enabled: store.presets.count > 1) { confirmRemove = true }

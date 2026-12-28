@@ -8,6 +8,9 @@ struct ActionCard: View {
     let duplicate: () -> Void
     let delete: () -> Void
 
+    @Environment(\.showsLoadingShimmer) private var showsLoadingShimmer
+    @Environment(\.redactionReasons) private var redaction
+
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             header
@@ -30,6 +33,7 @@ struct ActionCard: View {
                 .strokeBorder(isActive ? action.swatch.opacity(0.9) : Color.white.opacity(0.12),
                               lineWidth: isActive ? 2 : 1)
         }
+        .overlay { if showsLoadingShimmer { ShimmerSweepOverlay(cornerRadius: 24) } }
         .shadow(color: isActive ? action.swatch.opacity(0.5) : .clear, radius: 14)
         .animation(.easeInOut(duration: 0.3), value: isActive)
     }
@@ -38,10 +42,10 @@ struct ActionCard: View {
     private var header: some View {
         HStack(spacing: 12) {
             Circle()
-                .fill(action.swatch.opacity(0.35 + 0.65 * action.brightness))
+                .fill(redaction.isEmpty ? action.swatch.opacity(0.35 + 0.65 * action.brightness) : Color.white.opacity(0.14))
                 .frame(width: 28, height: 28)
                 .overlay(Circle().strokeBorder(.white.opacity(0.35), lineWidth: 1))
-                .shadow(color: action.swatch.opacity(0.7 * action.brightness), radius: 8)
+                .shadow(color: redaction.isEmpty ? action.swatch.opacity(0.7 * action.brightness) : .clear, radius: 8)
 
             HStack(spacing: 6) {
                 Text("while").foregroundStyle(.secondary)

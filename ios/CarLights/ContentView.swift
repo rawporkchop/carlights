@@ -1,227 +1,183 @@
 import SwiftUI
-import UIKit
 
 struct ContentView: View {
+    @EnvironmentObject private var store: Store
+    @EnvironmentObject private var ble: BLEManager
+    @State private var expanded: UUID?
+
+    private var ledColor: Color? {
+        guard let s = ble.status, s.isLit else { return nil }
+        return s.color
+    }
+
+    var body: some View {
+        ZStack {
+            Background(color: ledColor)
+            VStack(spacing: 0) {
+                Header()
+                    .padding(.horizontal, 20)
+                    .padding(.top, 8)
+                CarView(status: ble.status, glow: ledColor)
+                    .frame(height: 225)
+                    .padding(.horizontal, 12)
+                ActionStack(expanded: $expanded)
+            }
+        }
+        .safeAreaInset(edge: .bottom) {
+            PresetBar()
+                .padding(.bottom, 4)
+        }
+        .animation(.easeInOut(duration: 0.6), value: ble.status)
+        .onAppear {
+            if ProcessInfo.processInfo.arguments.contains("-expand") { expanded = store.actions.first?.id }
+        }
+    }
+}
+
+// MARK: - Background follows the LEDs, dimmed so content stays readable
+
+private struct Background: View {
+    let color: Color?
+
+    var body: some View {
+        ZStack {
+            Color.black
+            if let color {
+                LinearGradient(colors: [color.opacity(0.55), color.opacity(0.28), color.opacity(0.12)],
+                               startPoint: .top, endPoint: .bottom)
+                RadialGradient(colors: [color.opacity(0.35), .clear], center: .init(x: 0.5, y: 0.22),
+                               startRadius: 10, endRadius: 320)
+            }
+        }
+        .ignoresSafeArea()
+    }
+}
+
+// MARK: - Header
+
+private struct Header: View {
+    @EnvironmentObject private var store: Store
     @EnvironmentObject private var ble: BLEManager
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(spacing: 24) {
-                    StatusPill(status: ble.status)
-                    PreviewAndPower()
-                    Group {
-                        PresetGrid()
-                        ColorPicker("Custom color", selection: rgbColor, supportsOpacity: false)
-                            .padding(.horizontal, 4)
-                        SliderCard()
-                    }
-                    .disabled(!ble.isReady)
-                    .opacity(ble.isReady ? 1 : 0.4)
-                    if let info = ble.firmwareInfo {
-                        Text(info)
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                    }
+        HStack(alignment: .center) {
+            Text("CarLights")
+                .font(.largeTitle.weight(.bold))
+            Circle()
+                .fill(ble.link == .connected ? Color.green : Color.orange)
+                .frame(width: 7, height: 7)
+                .opacity(ble.link == .connected ? 0.9 : 0.7)
+                .contextMenu {
+                    Button("Forget board", systemImage: "xmark.circle", role: .destructive) { ble.forgetDevice() }
                 }
-                .padding()
-            }
-            .navigationTitle("CarLights")
-            .toolbar {
-                if ble.hasRememberedDevice {
-                    Menu {
-                        Button("Forget this board", role: .destructive) { ble.forgetDevice() }
-                    } label: {
-                        Image(systemName: "ellipsis.circle")
-                    }
-                }
-            }
+            Spacer()
+            PowerButton()
         }
     }
-
-    /// The RGB part of the state as a SwiftUI colour (white is separate).
-    private var rgbColor: Binding<Color> {
-        Binding(
-            get: {
-                Color(red: Double(ble.light.r) / 255, green: Double(ble.light.g) / 255,
-                      blue: Double(ble.light.b) / 255)
-            },
-            set: { newColor in
-                var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
-                UIColor(newColor).getRed(&r, green: &g, blue: &b, alpha: &a)
-                var l = ble.light
-                l.r = toByte(r); l.g = toByte(g); l.b = toByte(b)
-                l.on = true
-                ble.light = l
-            })
-    }
 }
 
-private func toByte(_ v: CGFloat) -> UInt8 {
-    UInt8((min(max(v, 0), 1) * 255).rounded())
-}
-
-private struct StatusPill: View {
-    let status: BLEManager.Status
+private struct PowerButton: View {
+    @EnvironmentObject private var store: Store
 
     var body: some View {
-        HStack(spacing: 8) {
-            Circle().fill(color).frame(width: 8, height: 8)
-            Text(text).font(.subheadline)
-        }
-        .padding(.horizontal, 14).padding(.vertical, 8)
-        .background(.thinMaterial, in: Capsule())
-    }
-
-    private var text: String {
-        switch status {
-        case .unsupported: return "Bluetooth LE not supported"
-        case .unauthorized: return "Bluetooth permission denied (Settings → CarLights)"
-        case .poweredOff: return "Bluetooth is off"
-        case .searching: return "Searching for CarLights…"
-        case .waiting(let n): return "Waiting for \(n)…"
-        case .connecting(let n): return "Connecting to \(n)…"
-        case .connected(let n): return "Connected to \(n)"
-        }
-    }
-
-    private var color: Color {
-        switch status {
-        case .connected: return .green
-        case .connecting, .waiting, .searching: return .orange
-        default: return .red
-        }
-    }
-}
-
-private struct PreviewAndPower: View {
-    @EnvironmentObject private var ble: BLEManager
-
-    var body: some View {
-        let l = ble.light
-        let lit = l.on && ble.isReady
+        let on = store.autoMode
         Button {
-            ble.light.on.toggle()
+            store.autoMode.toggle()
         } label: {
-            ZStack {
-                Circle()
-                    .fill(previewColor(l))
-                    .frame(width: 180, height: 180)
-                    .shadow(color: lit ? previewColor(l) : .clear, radius: 40)
-                Image(systemName: "power")
-                    .font(.system(size: 44, weight: .semibold))
-                    .foregroundStyle(lit ? .black.opacity(0.6) : .white.opacity(0.7))
-            }
+            Image(systemName: "power")
+                .font(.system(size: 20, weight: .semibold))
+                .foregroundStyle(on ? Color.white : Color.white.opacity(0.45))
+                .frame(width: 52, height: 52)
         }
         .buttonStyle(.plain)
-        .disabled(!ble.isReady)
-        .accessibilityLabel(l.on ? "Turn lights off" : "Turn lights on")
-        .padding(.vertical, 12)
-        .animation(.easeInOut(duration: 0.2), value: l)
-    }
-
-    /// Rough on-screen preview: RGB plus a warm-white tint, dimmed with brightness.
-    private func previewColor(_ l: LightState) -> Color {
-        guard l.on, ble.isReady else { return Color(white: 0.18) }
-        let w = Double(l.w) / 255
-        let scale = 0.3 + 0.7 * Double(l.brightness) / 255
-        func mix(_ c: UInt8, _ tint: Double) -> Double { min(1, Double(c) / 255 + w * tint) * scale }
-        return Color(red: mix(l.r, 1.0), green: mix(l.g, 0.82), blue: mix(l.b, 0.6))
+        .glassEffect(on ? .regular.tint(.white.opacity(0.18)).interactive() : .regular.interactive(), in: .circle)
+        .sensoryFeedback(.impact(weight: .medium), trigger: on)
+        .accessibilityLabel(on ? "Lights follow actions. Turn off" : "Lights off. Follow actions")
     }
 }
 
-private struct PresetGrid: View {
+// MARK: - Action stack
+
+private struct ActionStack: View {
+    @EnvironmentObject private var store: Store
     @EnvironmentObject private var ble: BLEManager
-    private let columns = Array(repeating: GridItem(.flexible(), spacing: 12), count: 5)
+    @Binding var expanded: UUID?
 
     var body: some View {
-        LazyVGrid(columns: columns, spacing: 12) {
-            ForEach(Preset.all) { p in
+        List {
+            ForEach($store.presets[store.selected].actions) { $action in
+                let index = store.actions.firstIndex(where: { $0.id == action.id }) ?? 0
+                ActionCard(action: $action,
+                           isActive: ble.status?.activeIndex == index && store.autoMode,
+                           isExpanded: expanded == action.id,
+                           toggle: { withAnimation(.snappy) { expanded = expanded == action.id ? nil : action.id } },
+                           duplicate: { withAnimation { store.duplicate(action.id) } },
+                           delete: { withAnimation { store.delete(action.id) } })
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                    .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+            }
+            .onMove { store.move(from: $0, to: $1) }
+
+            if store.actions.count < Store.maxActions {
                 Button {
-                    var l = ble.light
-                    l.r = p.r; l.g = p.g; l.b = p.b; l.w = p.w
-                    l.on = true
-                    ble.light = l
-                } label: {
-                    VStack(spacing: 4) {
-                        Circle()
-                            .fill(swatch(p))
-                            .frame(width: 40, height: 40)
-                            .overlay(Circle().stroke(.white.opacity(isCurrent(p) ? 0.9 : 0), lineWidth: 2))
-                        Text(p.name).font(.caption2).foregroundStyle(.secondary)
+                    withAnimation(.snappy) {
+                        store.addAction()
+                        expanded = store.actions.last?.id
                     }
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 20, weight: .semibold))
+                        .frame(maxWidth: .infinity, minHeight: 52)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 22))
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+                .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+                .accessibilityLabel("Add action")
             }
         }
-    }
-
-    private func swatch(_ p: Preset) -> Color {
-        let w = Double(p.w) / 255
-        return Color(red: min(1, Double(p.r) / 255 + w), green: min(1, Double(p.g) / 255 + w * 0.82),
-                     blue: min(1, Double(p.b) / 255 + w * 0.6))
-    }
-
-    private func isCurrent(_ p: Preset) -> Bool {
-        let l = ble.light
-        return l.r == p.r && l.g == p.g && l.b == p.b && l.w == p.w
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .environment(\.defaultMinListRowHeight, 0)
     }
 }
 
-private struct SliderCard: View {
-    @EnvironmentObject private var ble: BLEManager
+// MARK: - Presets
+
+private struct PresetBar: View {
+    @EnvironmentObject private var store: Store
+    @Namespace private var ns
 
     var body: some View {
-        VStack(spacing: 14) {
-            row("Brightness", systemImage: "sun.max", value: byte(\.brightness), tint: .yellow)
-            Divider()
-            row("Red", systemImage: "r.circle", value: byte(\.r), tint: .red)
-            row("Green", systemImage: "g.circle", value: byte(\.g), tint: .green)
-            row("Blue", systemImage: "b.circle", value: byte(\.b), tint: .blue)
-            row("White", systemImage: "w.circle", value: byte(\.w), tint: .white)
-            Divider()
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Label("Fade", systemImage: "timer")
-                    Spacer()
-                    Text("\(ble.light.fadeMs) ms").monospacedDigit().foregroundStyle(.secondary)
+        GlassEffectContainer(spacing: 8) {
+            HStack(spacing: 8) {
+                ForEach(0..<Store.presetCount, id: \.self) { i in
+                    let selected = store.selected == i
+                    let empty = store.presets[i].actions.isEmpty
+                    Button {
+                        withAnimation(.snappy) { store.selected = i }
+                    } label: {
+                        Text("\(i + 1)")
+                            .font(.headline.weight(selected ? .bold : .medium))
+                            .foregroundStyle(.white.opacity(selected ? 1 : (empty ? 0.35 : 0.7)))
+                            .frame(width: 56, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .glassEffect(selected ? .regular.tint(.white.opacity(0.22)).interactive() : .regular.interactive(),
+                                 in: .capsule)
+                    .glassEffectID(i, in: ns)
+                    .contextMenu {
+                        Button("Clear", systemImage: "trash", role: .destructive) { store.clearPreset(i) }
+                            .disabled(empty)
+                    }
+                    .sensoryFeedback(.selection, trigger: selected)
+                    .accessibilityLabel("Preset \(i + 1)\(empty ? ", empty" : "")")
                 }
-                Slider(value: fade, in: 0...2000, step: 50)
             }
         }
-        .padding()
-        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 16))
-    }
-
-    private func row(_ title: String, systemImage: String, value: Binding<Double>, tint: Color) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Label(title, systemImage: systemImage)
-                Spacer()
-                Text("\(Int(value.wrappedValue))").monospacedDigit().foregroundStyle(.secondary)
-            }
-            Slider(value: value, in: 0...255).tint(tint)
-        }
-    }
-
-    private func byte(_ kp: WritableKeyPath<LightState, UInt8>) -> Binding<Double> {
-        Binding(
-            get: { Double(ble.light[keyPath: kp]) },
-            set: { v in
-                var l = ble.light
-                l[keyPath: kp] = UInt8(clamping: Int(v.rounded()))
-                ble.light = l
-            })
-    }
-
-    private var fade: Binding<Double> {
-        Binding(
-            get: { Double(ble.light.fadeMs) },
-            set: { v in
-                var l = ble.light
-                l.fadeMs = UInt16(clamping: Int(v.rounded()))
-                ble.light = l
-            })
     }
 }

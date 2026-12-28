@@ -1,0 +1,275 @@
+import Foundation
+import SwiftUI
+
+// MARK: - Triggers (mirror firmware routines.h)
+
+enum Trigger: String, Codable, CaseIterable, Identifiable {
+    case always, anyDoor, driverDoor, passengerDoor, rearLeftDoor, rearRightDoor, power, alarm
+
+    var id: String { rawValue }
+
+    var wire: UInt8 {
+        switch self {
+        case .always: return 0
+        case .anyDoor: return 1
+        case .driverDoor: return 2
+        case .passengerDoor: return 3
+        case .rearLeftDoor: return 4
+        case .rearRightDoor: return 5
+        case .power: return 6
+        case .alarm: return 7
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .always: return "Always"
+        case .anyDoor: return "Any door"
+        case .driverDoor: return "Driver door"
+        case .passengerDoor: return "Passenger door"
+        case .rearLeftDoor: return "Rear left door"
+        case .rearRightDoor: return "Rear right door"
+        case .power: return "Power"
+        case .alarm: return "Alarm"
+        }
+    }
+
+    var states: [TriggerState] {
+        switch self {
+        case .always: return []
+        case .power: return [.off, .accessory, .ignition, .running]
+        case .alarm: return [.armed, .disarmed]
+        default: return [.open, .closed, .locked, .unlocked]
+        }
+    }
+}
+
+enum TriggerState: String, Codable, CaseIterable, Identifiable {
+    case open, closed, locked, unlocked
+    case off, accessory, ignition, running
+    case armed, disarmed
+
+    var id: String { rawValue }
+
+    var wire: UInt8 {
+        switch self {
+        case .open, .off, .armed: return 0
+        case .closed, .accessory, .disarmed: return 1
+        case .locked, .ignition: return 2
+        case .unlocked, .running: return 3
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .accessory: return "accessory on"
+        case .ignition: return "ignition on"
+        default: return rawValue
+        }
+    }
+}
+
+// MARK: - Action (one routine)
+
+struct Action: Codable, Identifiable, Equatable {
+    var id = UUID()
+    var trigger: Trigger = .anyDoor
+    var state: TriggerState = .open
+    var hue: Double = 0.08
+    var saturation: Double = 0.65
+    var white: Double = 0
+    var brightness: Double = 0.8
+    var inDelay: Double = 0      // seconds
+    var outDelay: Double = 2     // seconds
+    var fade: Double = 0.5       // seconds
+
+    var rgb: (r: Double, g: Double, b: Double) { hsv(hue, saturation, 1) }
+
+    /// 14-byte routine for the firmware: source, state, R G B W, brightness,
+    /// in/out delay ms, fade ms (little-endian), flags.
+    var wire: [UInt8] {
+        let c = rgb
+        func byte(_ v: Double) -> UInt8 { UInt8((min(max(v, 0), 1) * 255).rounded()) }
+        func ms(_ s: Double) -> [UInt8] {
+            let v = UInt16(clamping: Int((s * 1000).rounded()))
+            return [UInt8(v & 0xFF), UInt8(v >> 8)]
+        }
+        let stateByte = trigger == .always ? 0 : state.wire
+        return [trigger.wire, stateByte, byte(c.r), byte(c.g), byte(c.b), byte(white), byte(brightness)]
+            + ms(inDelay) + ms(outDelay) + ms(fade) + [1]
+    }
+
+    var swatch: Color { ledColor(r: rgb.r, g: rgb.g, b: rgb.b, w: white, brightness: 1) }
+
+    func duplicated() -> Action {
+        var a = self
+        a.id = UUID()
+        return a
+    }
+
+    /// Keeps `state` valid when the trigger changes.
+    mutating func setTrigger(_ t: Trigger) {
+        trigger = t
+        if !t.states.isEmpty && !t.states.contains(state) { state = t.states[0] }
+    }
+}
+
+func hsv(_ h: Double, _ s: Double, _ v: Double) -> (r: Double, g: Double, b: Double) {
+    let h6 = (h - floor(h)) * 6
+    let i = Int(h6) % 6
+    let f = h6 - floor(h6)
+    let p = v * (1 - s), q = v * (1 - s * f), t = v * (1 - s * (1 - f))
+    switch i {
+    case 0: return (v, t, p)
+    case 1: return (q, v, p)
+    case 2: return (p, v, t)
+    case 3: return (p, q, v)
+    case 4: return (t, p, v)
+    default: return (v, p, q)
+    }
+}
+
+/// On-screen approximation of the strip: RGB plus a warm-white tint.
+func ledColor(r: Double, g: Double, b: Double, w: Double, brightness: Double) -> Color {
+    Color(red: min(1, r + w) * brightness, green: min(1, g + w * 0.85) * brightness,
+          blue: min(1, b + w * 0.65) * brightness)
+}
+
+// MARK: - Presets
+
+struct Preset: Codable, Identifiable, Equatable {
+    var id = UUID()
+    var actions: [Action] = []
+}
+
+final class Store: ObservableObject {
+    static let presetCount = 4
+    static let maxActions = 16
+
+    @Published var presets: [Preset] { didSet { save() } }
+    @Published var selected: Int { didSet { save() } }
+    @Published var autoMode: Bool { didSet { save() } }
+
+    private let key = "store.v1"
+    private let persist: Bool
+
+    private struct Saved: Codable {
+        var presets: [Preset]
+        var selected: Int
+        var autoMode: Bool
+    }
+
+    init(demo: Bool = false) {
+        persist = !demo
+        if !demo, let data = UserDefaults.standard.data(forKey: key),
+           let s = try? JSONDecoder().decode(Saved.self, from: data), s.presets.count == Self.presetCount {
+            presets = s.presets
+            selected = min(max(s.selected, 0), Self.presetCount - 1)
+            autoMode = s.autoMode
+        } else {
+            presets = (0..<Self.presetCount).map { _ in Preset() }
+            selected = 0
+            autoMode = true
+        }
+        if demo { presets[0].actions = Store.demoActions }
+    }
+
+    var actions: [Action] {
+        get { presets[selected].actions }
+        set { presets[selected].actions = newValue }
+    }
+
+    func addAction() {
+        guard actions.count < Self.maxActions else { return }
+        actions.append(Action())
+    }
+
+    func duplicate(_ id: UUID) {
+        guard actions.count < Self.maxActions, let i = actions.firstIndex(where: { $0.id == id }) else { return }
+        actions.insert(actions[i].duplicated(), at: i + 1)
+    }
+
+    func delete(_ id: UUID) { actions.removeAll { $0.id == id } }
+
+    func move(from: IndexSet, to: Int) { actions.move(fromOffsets: from, toOffset: to) }
+
+    func clearPreset(_ i: Int) { presets[i].actions = [] }
+
+    private func save() {
+        guard persist, let data = try? JSONEncoder().encode(Saved(presets: presets, selected: selected, autoMode: autoMode))
+        else { return }
+        UserDefaults.standard.set(data, forKey: key)
+    }
+
+    static let demoActions: [Action] = [
+        Action(trigger: .anyDoor, state: .open, hue: 0.08, saturation: 0.55, white: 0.3, brightness: 1, inDelay: 0, outDelay: 3, fade: 0.4),
+        Action(trigger: .driverDoor, state: .unlocked, hue: 0.53, saturation: 0.9, white: 0, brightness: 0.6, inDelay: 0, outDelay: 30, fade: 1.5),
+        Action(trigger: .power, state: .running, hue: 0.75, saturation: 0.8, white: 0, brightness: 0.35, inDelay: 2, outDelay: 0, fade: 2),
+    ]
+}
+
+// MARK: - Car status from the board
+
+struct CarStatus: Equatable {
+    var canAlive = false
+    var power: UInt8?
+    var doorOpen: [Bool?] = [nil, nil, nil, nil]     // driver, passenger, rear left, rear right
+    var unlocked: [Bool?] = [nil, nil, nil, nil]
+    var security: UInt8?
+    var activeIndex: Int?
+    var autoMode = true
+    var r: UInt8 = 0, g: UInt8 = 0, b: UInt8 = 0, w: UInt8 = 0, brightness: UInt8 = 0
+
+    init() {}
+
+    init?(data: Data) {
+        let d = [UInt8](data)
+        guard d.count == 12 else { return nil }
+        canAlive = d[0] & 1 != 0
+        power = d[1] == 0xFF ? nil : d[1]
+        for i in 0..<4 {
+            doorOpen[i] = d[2] & (1 << (i + 4)) != 0 ? d[2] & (1 << i) != 0 : nil
+            unlocked[i] = d[3] & (1 << (i + 4)) != 0 ? d[3] & (1 << i) != 0 : nil
+        }
+        security = d[4] == 0xFF ? nil : d[4]
+        activeIndex = d[5] == 0xFF ? nil : Int(d[5])
+        autoMode = d[6] == 1
+        r = d[7]; g = d[8]; b = d[9]; w = d[10]; brightness = d[11]
+    }
+
+    var powerLabel: String? {
+        switch power {
+        case 0x00: return "OFF"
+        case 0x07: return "ACC"
+        case 0x08: return "ON"
+        case 0x0A: return "START"
+        case 0x09: return "RUN"
+        case nil: return nil
+        default: return "—"
+        }
+    }
+
+    var armed: Bool { security == 0x40 }
+
+    var isLit: Bool { brightness > 0 && (r | g | b | w) > 0 }
+
+    var color: Color {
+        ledColor(r: Double(r) / 255, g: Double(g) / 255, b: Double(b) / 255, w: Double(w) / 255,
+                 brightness: 0.35 + 0.65 * Double(brightness) / 255)
+    }
+
+    static let demo: CarStatus = {
+        var s = CarStatus()
+        s.canAlive = true
+        s.power = 0x07
+        s.doorOpen = [true, false, false, false]
+        s.unlocked = [true, true, true, true]
+        s.security = 0x00
+        s.activeIndex = 0
+        let c = Store.demoActions[0]
+        let rgb = c.rgb
+        s.r = UInt8(rgb.r * 255); s.g = UInt8(rgb.g * 255); s.b = UInt8(rgb.b * 255)
+        s.w = UInt8(c.white * 255); s.brightness = 255
+        return s
+    }()
+}

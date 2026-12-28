@@ -1,5 +1,8 @@
-// CarLights: RGBW LED strip controller for the ESP32-C3 SuperMini, driven over
-// Bluetooth LE.
+// CarLights: RGBW LED strip controller for the ESP32-C3 SuperMini.
+//
+// The phone app authors a stack of routines ("while <car state>, show <colour>")
+// and uploads them over Bluetooth LE; the board evaluates them against the
+// car's CAN bus on its own, phone or no phone. See routines.h.
 //
 // Hardware: one low-side logic-level N-MOSFET per channel (GPIO high = channel
 // on), common-anode 12 V RGBW strip.
@@ -12,16 +15,14 @@
 // frame after the car wakes its bus (unlock, door, ACC) pulls GPIO4 low and
 // wakes it again. It never sleeps while a computer is on its USB port.
 //
-// BLE protocol (see README.md): one service with two characteristics.
-//   state (read / write / write-without-response / notify), 8 bytes:
-//     [0] flags: bit0 = on; other bits must be 0
-//     [1] red    [2] green    [3] blue    [4] white     (0-255)
-//     [5] brightness (0-255, scales all four channels)
-//     [6..7] fade time in ms, little-endian (optional: a 6-byte write keeps the
-//            current fade time)
-//   info (read): UTF-8 string with the firmware name, version and pin map.
+// BLE (see README.md):
+//   control  (read/write/notify) 1 byte: 0 = off, 1 = auto (follow routines)
+//   routines (write)             upload protocol in routines.h
+//   status   (read/notify)       12 bytes: car state + what the LEDs show
+//   info     (read)              firmware name, version, pins
 //
-// USB serial (115200, type "help") offers the same controls for bench tests.
+// USB serial (115200, type "help") for bench tests, including "sim" to fake
+// car state without a bus.
 
 #include <Arduino.h>
 #include <BLEDevice.h>
@@ -31,12 +32,14 @@
 #include <driver/gpio.h>
 #include <driver/twai.h>
 #include <esp_sleep.h>
+#include <freertos/queue.h>
 #include <math.h>
 
 #include "carstate.h"
+#include "routines.h"
 
 #define FW_NAME    "CarLights"
-#define FW_VERSION "0.2.0"
+#define FW_VERSION "0.3.0"
 
 // ---------------------------------------------------------------- hardware --
 static const uint8_t CH_PINS[4] = {10, 7, 20, 6};  // R, G, B, W
@@ -60,37 +63,33 @@ static const uint32_t CAN_STUCK_LOW_US = 2000;
 static const uint64_t STUCK_RETRY_SLEEP_US = 60ULL * 1000000ULL;
 
 // -------------------------------------------------------------------- BLE --
-#define SERVICE_UUID "384fe3c3-6530-4631-9b6e-e4c9c087b2f2"
-#define STATE_UUID   "69d3fffc-838f-48be-86bc-c4f57791c058"
-#define INFO_UUID    "db9d36d9-f57d-43c0-b5bd-8bffecb8ecc5"
+#define SERVICE_UUID  "a919c11d-90bb-4000-b145-6d0291ecd904"
+#define CONTROL_UUID  "77628690-0961-4c2b-8ab8-d1d1d256ae35"
+#define ROUTINES_UUID "1d2c7693-abff-41ec-9d0e-06bdb6e7ba12"
+#define STATUS_UUID   "8a2892eb-2905-4630-b61d-60323a45e787"
+#define INFO_UUID     "db9d36d9-f57d-43c0-b5bd-8bffecb8ecc5"
 
 // ------------------------------------------------------------------ state --
-struct LightState {
-  bool on;
-  uint8_t rgbw[4];
-  uint8_t brightness;
-  uint16_t fadeMs;
-};
+enum Mode : uint8_t { MODE_OFF = 0, MODE_AUTO = 1 };
+static const int SHOWN_FORCE = -2;  // forces the output to be re-applied
+static const uint32_t STATUS_MIN_INTERVAL_MS = 100;
 
-static const LightState DEFAULT_STATE = {true, {255, 120, 40, 0}, 128, 300};
-static const size_t WIRE_LEN = 8;
-static const uint32_t SAVE_DELAY_MS = 3000;  // limit flash writes while dragging
+static Mode mode = MODE_AUTO;
+static routines::Stack stack;
+static int shownIdx = SHOWN_FORCE;  // routine currently on the LEDs, -1 = none
+static routines::Look shownLook = {{0, 0, 0, 0}, 0};
 
-enum class Source { Boot, Ble, Serial };
-
-static LightState target = DEFAULT_STATE;
-static float level[4];        // current perceptual level per channel, 0..1
+static float level[4];  // current perceptual level per channel, 0..1
 static float fadeFrom[4], fadeTo[4];
 static uint32_t fadeStartMs, fadeDurMs;
 static bool fading = false;
 static int32_t lastDuty[4] = {-1, -1, -1, -1};
+static bool testRunning = false;
 
-static bool saveDirty = false;
-static uint32_t lastChangeMs = 0;
 static Preferences prefs;
 
 static BLEServer *server;
-static BLECharacteristic *stateChar;
+static BLECharacteristic *controlChar, *statusChar;
 static volatile bool bleConnected = false;
 static volatile bool needAdvertise = false;
 static volatile bool bleActivity = false;
@@ -100,37 +99,17 @@ static bool canRunning = false;
 static char canError[64] = "";
 static bool autoSleep = true;
 static uint32_t lastActivityMs = 0;  // last CAN frame, BLE write or serial command
+static uint32_t lastFrameMs = 0;
 
-// The BLE host task fills this in; loop() applies it.
-static portMUX_TYPE pendingMux = portMUX_INITIALIZER_UNLOCKED;
-static uint8_t pendingBuf[WIRE_LEN];
-static size_t pendingLen = 0;
-static bool pendingValid = false;
+// BLE writes arrive on the BLE host task; loop() handles them in order.
+struct BleMsg {
+  uint8_t kind;  // 0 = control, 1 = routines
+  uint8_t len;
+  uint8_t data[20];
+};
+static QueueHandle_t bleQueue;
 
-static void encode(const LightState &s, uint8_t out[WIRE_LEN]) {
-  out[0] = s.on ? 0x01 : 0x00;
-  for (int i = 0; i < 4; i++) out[1 + i] = s.rgbw[i];
-  out[5] = s.brightness;
-  out[6] = s.fadeMs & 0xFF;
-  out[7] = s.fadeMs >> 8;
-}
-
-static bool decode(const uint8_t *in, size_t len, const LightState &prev, LightState &out) {
-  if (len != 6 && len != WIRE_LEN) return false;
-  if (in[0] & ~0x01) return false;
-  out = prev;
-  out.on = in[0] & 0x01;
-  for (int i = 0; i < 4; i++) out.rgbw[i] = in[1 + i];
-  out.brightness = in[5];
-  if (len == WIRE_LEN) out.fadeMs = in[6] | (in[7] << 8);
-  return true;
-}
-
-static float targetLevel(const LightState &s, int ch) {
-  if (!s.on) return 0.0f;
-  return (s.rgbw[ch] / 255.0f) * (s.brightness / 255.0f);
-}
-
+// ----------------------------------------------------------------- output --
 static void writeOutputs() {
   for (int i = 0; i < 4; i++) {
     int32_t duty = lroundf(powf(level[i], GAMMA) * PWM_MAX);
@@ -141,29 +120,21 @@ static void writeOutputs() {
   }
 }
 
-static void publishState(bool notify) {
-  if (!stateChar) return;
-  uint8_t buf[WIRE_LEN];
-  encode(target, buf);
-  stateChar->setValue(buf, WIRE_LEN);
-  if (notify && bleConnected) stateChar->notify();
-}
-
-static void applyState(const LightState &s, Source src, uint16_t fadeOverrideMs = 0xFFFF) {
-  target = s;
+static void fadeTo4(const float to[4], uint32_t ms) {
   for (int i = 0; i < 4; i++) {
     fadeFrom[i] = level[i];
-    fadeTo[i] = targetLevel(s, i);
+    fadeTo[i] = to[i];
   }
   fadeStartMs = millis();
-  fadeDurMs = (fadeOverrideMs != 0xFFFF) ? fadeOverrideMs : s.fadeMs;
+  fadeDurMs = ms;
   fading = true;
-  if (src != Source::Boot) {
-    saveDirty = true;
-    lastChangeMs = millis();
-  }
-  // The phone already knows what it wrote; tell it about other changes.
-  publishState(src == Source::Serial);
+}
+
+static void showLook(const routines::Look &l, uint32_t fadeMs) {
+  float to[4];
+  for (int i = 0; i < 4; i++) to[i] = (l.rgbw[i] / 255.0f) * (l.brightness / 255.0f);
+  shownLook = l;
+  fadeTo4(to, fadeMs);
 }
 
 static void serviceFade() {
@@ -175,31 +146,91 @@ static void serviceFade() {
   if (k >= 1.0f) fading = false;
 }
 
-static void saveNow() {
-  if (!saveDirty) return;
-  uint8_t buf[WIRE_LEN];
-  encode(target, buf);
-  prefs.putBytes("state", buf, WIRE_LEN);
-  saveDirty = false;
+// --------------------------------------------------------------- routines --
+static void serviceRoutines() {
+  int idx = stack.update(carState, millis());  // timers tick even while off
+  if (mode == MODE_OFF) idx = -1;
+  if (idx == shownIdx) return;
+  // Entering a routine uses its fade; leaving to nothing uses the old one's.
+  uint32_t fade = 500;
+  if (idx >= 0) fade = stack.at(idx).fadeMs;
+  else if (shownIdx >= 0 && shownIdx < stack.count()) fade = stack.at(shownIdx).fadeMs;
+  static const routines::Look dark = {{0, 0, 0, 0}, 0};
+  showLook(idx >= 0 ? stack.at(idx).look : dark, fade);
+  if (idx != shownIdx && shownIdx != SHOWN_FORCE) Serial.printf("routine: %d -> %d\n", shownIdx, idx);
+  shownIdx = idx;
 }
 
-static void serviceSave() {
-  if (saveDirty && millis() - lastChangeMs >= SAVE_DELAY_MS) saveNow();
+static void saveRoutines() {
+  uint8_t buf[routines::Stack::MAX_SERIALIZED];
+  size_t n = stack.serialize(buf);
+  prefs.putBytes("routines", buf, n);
 }
 
-static LightState loadState() {
-  uint8_t buf[WIRE_LEN];
-  LightState s;
-  if (prefs.getBytesLength("state") == WIRE_LEN && prefs.getBytes("state", buf, WIRE_LEN) == WIRE_LEN &&
-      decode(buf, WIRE_LEN, DEFAULT_STATE, s)) {
-    return s;
+static void loadRoutines() {
+  uint8_t buf[routines::Stack::MAX_SERIALIZED];
+  size_t n = prefs.getBytesLength("routines");
+  if (n && n <= sizeof(buf) && prefs.getBytes("routines", buf, n) == n && stack.deserialize(buf, n, millis())) {
+    Serial.printf("routines: %u loaded\n", stack.count());
+  } else {
+    Serial.println("routines: none saved");
   }
-  return DEFAULT_STATE;
+  uint8_t m = prefs.getUChar("mode", MODE_AUTO);
+  mode = m == MODE_OFF ? MODE_OFF : MODE_AUTO;
 }
 
-static void printState(const LightState &s) {
-  Serial.printf("on=%d R=%u G=%u B=%u W=%u bri=%u fade=%ums ble=%s\n", s.on, s.rgbw[0], s.rgbw[1], s.rgbw[2],
-                s.rgbw[3], s.brightness, s.fadeMs, bleConnected ? "connected" : "advertising");
+static void setMode(Mode m) {
+  if (m == mode) return;
+  mode = m;
+  prefs.putUChar("mode", mode);
+  uint8_t v = mode;
+  controlChar->setValue(&v, 1);
+  if (bleConnected) controlChar->notify();
+}
+
+static void printRoutines() {
+  Serial.printf("mode=%s, %u routines, showing %d\n", mode == MODE_AUTO ? "auto" : "off", stack.count(), shownIdx);
+  for (uint8_t i = 0; i < stack.count(); i++) {
+    const routines::Routine &r = stack.at(i);
+    Serial.printf("  %u%s src=%u state=%u rgbw=%u,%u,%u,%u bri=%u in=%u out=%u fade=%u%s\n", i,
+                  r.active() ? "*" : " ", r.when.source, r.when.state, r.look.rgbw[0], r.look.rgbw[1], r.look.rgbw[2],
+                  r.look.rgbw[3], r.look.brightness, r.inDelayMs, r.outDelayMs, r.fadeMs, r.enabled ? "" : " (disabled)");
+  }
+}
+
+// ----------------------------------------------------------------- status --
+// [0] flags (bit0 = CAN frames in the last 2 s)  [1] power mode (0xFF unknown)
+// [2] doors open: bits0-3 driver,pass,RL,RR; bits4-7 known
+// [3] doors unlocked: same layout  [4] security (0xFF unknown)
+// [5] routine shown (0xFF none)  [6] mode  [7..10] R G B W  [11] brightness
+static const size_t STATUS_LEN = 12;
+
+static void buildStatus(uint8_t *b) {
+  b[0] = (canRunning && carState.frames && millis() - lastFrameMs < 2000) ? 0x01 : 0x00;
+  b[1] = carState.powerMode < 0 ? 0xFF : (uint8_t)carState.powerMode;
+  b[2] = b[3] = 0;
+  for (int i = 0; i < car::DOOR_COUNT; i++) {
+    if (carState.doorOpen[i] >= 0) b[2] |= (1 << (i + 4)) | (carState.doorOpen[i] << i);
+    if (carState.unlocked[i] >= 0) b[3] |= (1 << (i + 4)) | (carState.unlocked[i] << i);
+  }
+  b[4] = carState.security < 0 ? 0xFF : (uint8_t)carState.security;
+  b[5] = shownIdx >= 0 ? shownIdx : 0xFF;
+  b[6] = mode;
+  memcpy(b + 7, shownLook.rgbw, 4);
+  b[11] = shownLook.brightness;
+}
+
+static void serviceStatus() {
+  static uint8_t last[STATUS_LEN];
+  static uint32_t lastMs = 0;
+  if (!statusChar || millis() - lastMs < STATUS_MIN_INTERVAL_MS) return;
+  uint8_t b[STATUS_LEN];
+  buildStatus(b);
+  if (!memcmp(b, last, STATUS_LEN)) return;
+  memcpy(last, b, STATUS_LEN);
+  lastMs = millis();
+  statusChar->setValue(b, STATUS_LEN);
+  if (bleConnected) statusChar->notify();
 }
 
 // ------------------------------------------------------------ BLE handlers --
@@ -211,49 +242,70 @@ class ServerCallbacks : public BLEServerCallbacks {
   }
 };
 
-class StateCallbacks : public BLECharacteristicCallbacks {
+class QueueCallbacks : public BLECharacteristicCallbacks {
+ public:
+  explicit QueueCallbacks(uint8_t kind) : kind_(kind) {}
   void onWrite(BLECharacteristic *c) override {
     String v = c->getValue();
     bleActivity = true;
-    portENTER_CRITICAL(&pendingMux);
-    pendingLen = v.length() <= WIRE_LEN ? v.length() : WIRE_LEN + 1;  // too long = invalid
-    memcpy(pendingBuf, v.c_str(), min((size_t)v.length(), WIRE_LEN));
-    pendingValid = true;
-    portEXIT_CRITICAL(&pendingMux);
+    BleMsg m;
+    m.kind = kind_;
+    m.len = v.length() <= sizeof(m.data) ? v.length() : 0xFF;  // 0xFF = too long
+    memcpy(m.data, v.c_str(), min((size_t)v.length(), sizeof(m.data)));
+    xQueueSend(bleQueue, &m, 0);
   }
+
+ private:
+  uint8_t kind_;
 };
 
-static void servicePendingWrite() {
-  uint8_t buf[WIRE_LEN];
-  size_t len;
-  portENTER_CRITICAL(&pendingMux);
-  bool have = pendingValid;
-  len = pendingLen;
-  memcpy(buf, pendingBuf, WIRE_LEN);
-  pendingValid = false;
-  portEXIT_CRITICAL(&pendingMux);
-  if (!have) return;
-
-  LightState s;
-  if (decode(buf, len, target, s)) {
-    applyState(s, Source::Ble);
-  } else {
-    Serial.printf("ble: ignored bad write (%u bytes)\n", (unsigned)len);
-    publishState(true);  // put the real state back on the characteristic
+static void serviceBle() {
+  BleMsg m;
+  while (xQueueReceive(bleQueue, &m, 0) == pdTRUE) {
+    if (m.len == 0xFF) {
+      Serial.println("ble: write too long, ignored");
+      continue;
+    }
+    if (m.kind == 0) {
+      if (m.len == 1 && m.data[0] <= MODE_AUTO) {
+        setMode((Mode)m.data[0]);
+        Serial.printf("ble: mode %s\n", mode == MODE_AUTO ? "auto" : "off");
+      } else {
+        Serial.println("ble: bad control write");
+      }
+    } else {
+      routines::Stack::Result r = stack.message(m.data, m.len, millis());
+      if (r == routines::Stack::COMMITTED) {
+        saveRoutines();
+        shownIdx = SHOWN_FORCE;
+        Serial.printf("ble: %u routines received\n", stack.count());
+      } else if (r == routines::Stack::ERROR) {
+        Serial.printf("ble: bad routines message (op 0x%02X, %u bytes)\n", m.len ? m.data[0] : 0, m.len);
+      }
+    }
   }
 }
 
 static void setupBle() {
+  bleQueue = xQueueCreate(40, sizeof(BleMsg));
   BLEDevice::init(FW_NAME);
   server = BLEDevice::createServer();
   server->setCallbacks(new ServerCallbacks());
 
   BLEService *svc = server->createService(SERVICE_UUID);
-  stateChar = svc->createCharacteristic(STATE_UUID, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE |
-                                                        BLECharacteristic::PROPERTY_WRITE_NR |
-                                                        BLECharacteristic::PROPERTY_NOTIFY);
-  stateChar->setCallbacks(new StateCallbacks());
-  publishState(false);
+  controlChar = svc->createCharacteristic(
+      CONTROL_UUID, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_NOTIFY);
+  controlChar->setCallbacks(new QueueCallbacks(0));
+  uint8_t v = mode;
+  controlChar->setValue(&v, 1);
+
+  BLECharacteristic *rc = svc->createCharacteristic(ROUTINES_UUID, BLECharacteristic::PROPERTY_WRITE);
+  rc->setCallbacks(new QueueCallbacks(1));
+
+  statusChar = svc->createCharacteristic(STATUS_UUID, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
+  uint8_t st[STATUS_LEN];
+  buildStatus(st);
+  statusChar->setValue(st, STATUS_LEN);
 
   BLECharacteristic *info = svc->createCharacteristic(INFO_UUID, BLECharacteristic::PROPERTY_READ);
   char infoStr[112];
@@ -312,7 +364,7 @@ static void serviceCan() {
     uint8_t len = m.data_length_code > 8 ? 8 : m.data_length_code;
     carState.apply(m.identifier, m.extd, m.data, len, printCarEvent);
   }
-  if (n) lastActivityMs = millis();
+  if (n) lastActivityMs = lastFrameMs = millis();
 }
 
 static void printCar() {
@@ -347,7 +399,6 @@ static void enterDeepSleep() {
     serviceFade();
     delay(4);
   }
-  saveNow();
   canEnd();
 
   // Bus woke up during the fade? Stay awake.
@@ -372,7 +423,7 @@ static void enterDeepSleep() {
   if (busActive) {
     Serial.println("sleep: cancelled, CAN bus active");
     canRunning = canBegin();
-    applyState(target, Source::Boot, 500);
+    shownIdx = SHOWN_FORCE;  // fade back to whatever the routines say
     lastActivityMs = millis();
     return;
   }
@@ -431,52 +482,70 @@ static void channelTest() {
   Serial.println("test: done");
 }
 
+// "sim" sets car state by hand for bench tests (real CAN frames overwrite it).
+static bool simCommand(const char *line) {
+  char what[16], val[16];
+  if (sscanf(line, "sim %15s %15s", what, val) != 2) return false;
+  static const char *doors[] = {"driver", "passenger", "rl", "rr"};
+  for (int i = 0; i < car::DOOR_COUNT; i++) {
+    if (strcmp(what, doors[i])) continue;
+    if (!strcmp(val, "open")) carState.doorOpen[i] = 1;
+    else if (!strcmp(val, "closed")) carState.doorOpen[i] = 0;
+    else if (!strcmp(val, "locked")) carState.unlocked[i] = 0;
+    else if (!strcmp(val, "unlocked")) carState.unlocked[i] = 1;
+    else return false;
+    return true;
+  }
+  if (!strcmp(what, "power")) {
+    if (!strcmp(val, "off")) carState.powerMode = 0x00;
+    else if (!strcmp(val, "acc")) carState.powerMode = 0x07;
+    else if (!strcmp(val, "on")) carState.powerMode = 0x08;
+    else if (!strcmp(val, "run")) carState.powerMode = 0x09;
+    else return false;
+    return true;
+  }
+  if (!strcmp(what, "alarm")) {
+    if (!strcmp(val, "armed")) carState.security = 0x40;
+    else if (!strcmp(val, "disarmed")) carState.security = 0x00;
+    else return false;
+    return true;
+  }
+  return false;
+}
+
 static void handleCommand(char *line) {
-  LightState s = target;
-  unsigned a, b, c, d;
   lastActivityMs = millis();
   if (!strcmp(line, "?") || !strcmp(line, "status")) {
-    printState(target);
+    printRoutines();
     printCar();
-    return;
   } else if (!strcmp(line, "help")) {
-    Serial.println("commands: ?  on  off  c R G B W  b BRI  f MS  test  info  can  sleep  autosleep on|off");
-    return;
+    Serial.println("commands: ?  routines  mode auto|off  sim <driver|passenger|rl|rr> <open|closed|locked|unlocked>");
+    Serial.println("          sim power <off|acc|on|run>  sim alarm <armed|disarmed>  can  test  info  sleep  autosleep on|off");
+  } else if (!strcmp(line, "routines")) {
+    printRoutines();
+  } else if (!strcmp(line, "mode auto") || !strcmp(line, "mode off")) {
+    setMode(!strcmp(line, "mode auto") ? MODE_AUTO : MODE_OFF);
+    printRoutines();
+  } else if (!strncmp(line, "sim ", 4)) {
+    if (simCommand(line)) printCar();
+    else Serial.println("? usage: sim <driver|passenger|rl|rr> <open|closed|locked|unlocked> | sim power <off|acc|on|run> | sim alarm <armed|disarmed>");
   } else if (!strcmp(line, "can")) {
     printCar();
-    return;
   } else if (!strcmp(line, "sleep")) {
     Serial.println("sleep: forced; ground GPIO4 or press RESET to wake (USB will disconnect)");
     enterDeepSleep();
-    return;
   } else if (!strcmp(line, "autosleep on") || !strcmp(line, "autosleep off")) {
     autoSleep = !strcmp(line, "autosleep on");
     Serial.printf("autosleep %s (not saved; on again after reset)\n", autoSleep ? "on" : "off");
-    return;
   } else if (!strcmp(line, "info")) {
     Serial.printf("%s %s, pins R%u G%u B%u W%u, PWM %luHz/%ubit, CAN RX GPIO%d 125k listen-only\n", FW_NAME,
                   FW_VERSION, CH_PINS[0], CH_PINS[1], CH_PINS[2], CH_PINS[3], (unsigned long)PWM_FREQ_HZ, PWM_BITS,
                   (int)PIN_CAN_RX);
-    return;
   } else if (!strcmp(line, "test")) {
     channelTest();
-    return;
-  } else if (!strcmp(line, "on")) {
-    s.on = true;
-  } else if (!strcmp(line, "off")) {
-    s.on = false;
-  } else if (sscanf(line, "c %u %u %u %u", &a, &b, &c, &d) == 4 && a < 256 && b < 256 && c < 256 && d < 256) {
-    s.rgbw[0] = a; s.rgbw[1] = b; s.rgbw[2] = c; s.rgbw[3] = d;
-  } else if (sscanf(line, "b %u", &a) == 1 && a < 256) {
-    s.brightness = a;
-  } else if (sscanf(line, "f %u", &a) == 1 && a < 65536) {
-    s.fadeMs = a;
   } else {
-    Serial.printf("? unknown or out of range: '%s' (type help)\n", line);
-    return;
+    Serial.printf("? unknown: '%s' (type help)\n", line);
   }
-  applyState(s, Source::Serial);
-  printState(target);
 }
 
 static void serviceSerial() {
@@ -509,8 +578,7 @@ void setup() {
   for (int i = 0; i < 4; i++) {
     level[i] = 0.0f;
     if (!ledcAttach(CH_PINS[i], PWM_FREQ_HZ, PWM_BITS)) {
-      // Reported once the serial port is up.
-      lastDuty[i] = -2;
+      lastDuty[i] = -2;  // reported once the serial port is up
     } else {
       ledcWrite(CH_PINS[i], 0);
       lastDuty[i] = 0;
@@ -530,7 +598,6 @@ void setup() {
   for (int i = 0; i < 4; i++) {
     if (lastDuty[i] == -2) Serial.printf("ERROR: PWM attach failed on GPIO%u\n", CH_PINS[i]);
   }
-
   Serial.printf("wake: %s\n", cause == ESP_SLEEP_WAKEUP_GPIO    ? "CAN bus activity on GPIO4"
                                : cause == ESP_SLEEP_WAKEUP_TIMER ? "60 s retry timer (GPIO4 was stuck low)"
                                                                  : "power-on or reset");
@@ -538,19 +605,17 @@ void setup() {
   lastActivityMs = millis();
 
   prefs.begin("carlights", false);
-  LightState s = loadState();
-
+  loadRoutines();
   setupBle();
-  applyState(s, Source::Boot, 800);  // soft power-on fade to the saved state
-  printState(target);
 }
 
 void loop() {
-  servicePendingWrite();
+  serviceBle();
   serviceCan();
   serviceSerial();
+  if (!testRunning) serviceRoutines();
   serviceFade();
-  serviceSave();
+  serviceStatus();
   serviceStatusLed();
   serviceSleep();
   if (needAdvertise) {

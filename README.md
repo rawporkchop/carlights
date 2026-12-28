@@ -112,18 +112,19 @@ upload again.
   stay smooth.
 - **Fades:** each change fades over the configured time. Fading happens in
   perceptual space, so it looks even.
-- **Saved state:** the last state is saved to flash 3 s after the last change,
-  which avoids wearing out the flash while you drag a slider. At power-on the
-  board fades up to the saved state over 0.8 s.
+- **Saved state:** the routine stack and the mode are saved to flash when they
+  arrive. After power-on or a wake from sleep, the board fades into whatever
+  routine is active.
 
 **Serial console (115200):** type `help`. Commands:
-- `?` shows the current state.
-- `on` and `off` switch the strip on or off.
-- `c R G B W` sets the colour.
-- `b BRI` sets the brightness.
-- `f MS` sets the fade time.
+- `?` shows the routines and the car state.
+- `routines` lists the stack; active routines are marked `*`.
+- `mode auto|off` switches the mode.
+- `sim ...` fakes car state for bench tests (see below).
+- `can` shows the CAN status and the decoded car state.
 - `test` turns each channel on fully for 1 s, which checks the wiring.
 - `info` shows the firmware version and pin map.
+- `sleep` forces deep sleep; `autosleep on|off` turns automatic sleep on or off.
 
 ## Routines and BLE protocol
 

@@ -29,13 +29,57 @@ the same time.
   the engine runs and spikes higher, so never feed it to the board directly.
 - **Ground:** the board, the buck converter and the MOSFET sources share one
   ground.
-- **Pins to leave alone:**
+- **Pins to leave alone** (GPIO4 is taken by CAN RXD, see below):
   - GPIO8 is the onboard LED, which the firmware uses for status.
   - GPIO9 is the BOOT button.
   - GPIO18 and GPIO19 carry USB.
 
 The status LED blinks briefly every 2 s while the board is advertising and
 stays off while a phone is connected.
+
+### Car CAN bus (receive only) and sleep
+
+| Transceiver pin | Goes to |
+|---|---|
+| CANH / CANL | car B-CAN H / L (125 kbit/s) |
+| RXD | GPIO4: CAN receive *and* deep-sleep wake |
+| TXD | **3.3 V**, not the ESP32, so the node can never drive the bus |
+| VCC / GND | board 3.3 V / GND (use a 3.3 V transceiver, or level-shift RXD) |
+
+The CAN controller runs listen-only and has no TX pin routed. In listen-only
+mode it never sends frames, ACKs or error flags.
+
+How it sleeps and wakes:
+1. **Sleeping:**
+   - Once no CAN frame, BLE write or serial command has arrived for 10 s, the
+     board fades the strip out over 1 s, saves its state and enters deep
+     sleep.
+   - The MOSFET gates are held low while it sleeps.
+   - It never sleeps while a computer is on its USB port, so flashing and the
+     serial console keep working. `autosleep off` also stops it from sleeping,
+     until the next reset.
+2. **Waking:**
+   - Only GPIO0–5 can wake the C3; this design uses GPIO4.
+   - While the car's bus sleeps, RXD idles high. The first frame after the car
+     wakes its bus (unlock, door, ACC) pulls GPIO4 low, and the C3 boots
+     within a few hundred ms.
+3. **After waking:** the board restores the saved colour, restarts CAN and
+   decodes power mode, doors, locks, security and fob presses. It prints each
+   change as `car: ...` on the serial console. `can` shows the current car
+   state.
+
+Bench test: unplug USB from the computer and power the board some other way.
+Wait 10 s for it to sleep, then briefly connect GPIO4 to GND to wake it. You can
+also type `sleep` to force sleep; the USB serial port drops when it does.
+
+`firmware/test/replay.cpp` runs the same decoder over sniffer CSV logs on the
+Mac:
+
+```sh
+cd firmware/test
+c++ -std=c++17 -I ../carlights replay.cpp -o /tmp/replay
+/tmp/replay ../../../logs/driver_door.csv
+```
 
 ## Firmware
 

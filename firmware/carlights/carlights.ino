@@ -5,6 +5,13 @@
 // on), common-anode 12 V RGBW strip.
 //   R = GPIO10, G = GPIO7, B = GPIO20, W = GPIO6
 //
+// Car CAN (B-CAN, 125 kbit/s) is received, never transmitted:
+//   transceiver RXD -> GPIO4 (CAN receive and deep-sleep wake)
+//   transceiver TXD -> tied to 3.3 V, not connected to the ESP32
+// The board deep-sleeps once the bus has been idle for 10 s, and the first
+// frame after the car wakes its bus (unlock, door, ACC) pulls GPIO4 low and
+// wakes it again. It never sleeps while a computer is on its USB port.
+//
 // BLE protocol (see README.md): one service with two characteristics.
 //   state (read / write / write-without-response / notify), 8 bytes:
 //     [0] flags: bit0 = on; other bits must be 0
@@ -21,10 +28,15 @@
 #include <BLEServer.h>
 #include <BLEUtils.h>
 #include <Preferences.h>
+#include <driver/gpio.h>
+#include <driver/twai.h>
+#include <esp_sleep.h>
 #include <math.h>
 
+#include "carstate.h"
+
 #define FW_NAME    "CarLights"
-#define FW_VERSION "0.1.0"
+#define FW_VERSION "0.2.0"
 
 // ---------------------------------------------------------------- hardware --
 static const uint8_t CH_PINS[4] = {10, 7, 20, 6};  // R, G, B, W
@@ -34,6 +46,11 @@ static const uint32_t PWM_FREQ_HZ = 2000;
 static const uint8_t PWM_BITS = 13;
 static const uint32_t PWM_MAX = (1u << PWM_BITS) - 1;
 static const float GAMMA = 2.2f;
+
+// ---------------------------------------------------------------- CAN bus --
+// Only GPIO0-5 can wake the C3 from deep sleep.
+static const gpio_num_t PIN_CAN_RX = GPIO_NUM_4;
+static const uint32_t SLEEP_AFTER_IDLE_MS = 10000;
 
 // -------------------------------------------------------------------- BLE --
 #define SERVICE_UUID "384fe3c3-6530-4631-9b6e-e4c9c087b2f2"
@@ -69,6 +86,12 @@ static BLEServer *server;
 static BLECharacteristic *stateChar;
 static volatile bool bleConnected = false;
 static volatile bool needAdvertise = false;
+static volatile bool bleActivity = false;
+
+static car::State carState;
+static bool canRunning = false;
+static bool autoSleep = true;
+static uint32_t lastActivityMs = 0;  // last CAN frame, BLE write or serial command
 
 // The BLE host task fills this in; loop() applies it.
 static portMUX_TYPE pendingMux = portMUX_INITIALIZER_UNLOCKED;
@@ -144,12 +167,16 @@ static void serviceFade() {
   if (k >= 1.0f) fading = false;
 }
 
-static void serviceSave() {
-  if (!saveDirty || millis() - lastChangeMs < SAVE_DELAY_MS) return;
+static void saveNow() {
+  if (!saveDirty) return;
   uint8_t buf[WIRE_LEN];
   encode(target, buf);
   prefs.putBytes("state", buf, WIRE_LEN);
   saveDirty = false;
+}
+
+static void serviceSave() {
+  if (saveDirty && millis() - lastChangeMs >= SAVE_DELAY_MS) saveNow();
 }
 
 static LightState loadState() {
@@ -179,6 +206,7 @@ class ServerCallbacks : public BLEServerCallbacks {
 class StateCallbacks : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic *c) override {
     String v = c->getValue();
+    bleActivity = true;
     portENTER_CRITICAL(&pendingMux);
     pendingLen = v.length() <= WIRE_LEN ? v.length() : WIRE_LEN + 1;  // too long = invalid
     memcpy(pendingBuf, v.c_str(), min((size_t)v.length(), WIRE_LEN));
@@ -220,9 +248,9 @@ static void setupBle() {
   publishState(false);
 
   BLECharacteristic *info = svc->createCharacteristic(INFO_UUID, BLECharacteristic::PROPERTY_READ);
-  char infoStr[96];
-  snprintf(infoStr, sizeof(infoStr), "%s %s; R=GPIO%u G=GPIO%u B=GPIO%u W=GPIO%u; PWM %luHz %ubit", FW_NAME,
-           FW_VERSION, CH_PINS[0], CH_PINS[1], CH_PINS[2], CH_PINS[3], (unsigned long)PWM_FREQ_HZ, PWM_BITS);
+  char infoStr[112];
+  snprintf(infoStr, sizeof(infoStr), "%s %s; R=GPIO%u G=GPIO%u B=GPIO%u W=GPIO%u; CAN RX=GPIO%d", FW_NAME,
+           FW_VERSION, CH_PINS[0], CH_PINS[1], CH_PINS[2], CH_PINS[3], (int)PIN_CAN_RX);
   info->setValue(String(infoStr));
 
   svc->start();
@@ -230,6 +258,130 @@ static void setupBle() {
   adv->addServiceUUID(SERVICE_UUID);
   adv->setScanResponse(true);  // the name goes in the scan response
   BLEDevice::startAdvertising();
+}
+
+// ------------------------------------------------------------- CAN receive --
+static void printCarEvent(const char *text) { Serial.printf("car: %s\n", text); }
+
+static bool canBegin() {
+  // Listen-only: the controller never sends a frame, an ACK or an error flag,
+  // and no TX pin is routed at all.
+  twai_general_config_t g = TWAI_GENERAL_CONFIG_DEFAULT(TWAI_IO_UNUSED, PIN_CAN_RX, TWAI_MODE_LISTEN_ONLY);
+  g.rx_queue_len = 64;
+  twai_timing_config_t t = TWAI_TIMING_CONFIG_125KBITS();
+  twai_filter_config_t f = TWAI_FILTER_CONFIG_ACCEPT_ALL();
+  esp_err_t err = twai_driver_install(&g, &t, &f);
+  if (err != ESP_OK) {
+    Serial.printf("ERROR: CAN driver install failed: %s\n", esp_err_to_name(err));
+    return false;
+  }
+  err = twai_start();
+  if (err != ESP_OK) {
+    Serial.printf("ERROR: CAN start failed: %s\n", esp_err_to_name(err));
+    twai_driver_uninstall();
+    return false;
+  }
+  gpio_pullup_en(PIN_CAN_RX);  // recessive level when no transceiver is attached
+  return true;
+}
+
+static void canEnd() {
+  if (!canRunning) return;
+  twai_stop();
+  twai_driver_uninstall();
+  canRunning = false;
+}
+
+static void serviceCan() {
+  if (!canRunning) return;
+  twai_message_t m;
+  int n = 0;
+  while (n < 64 && twai_receive(&m, 0) == ESP_OK) {
+    n++;
+    if (m.rtr) continue;
+    uint8_t len = m.data_length_code > 8 ? 8 : m.data_length_code;
+    carState.apply(m.identifier, m.extd, m.data, len, printCarEvent);
+  }
+  if (n) lastActivityMs = millis();
+}
+
+static void printCar() {
+  twai_status_info_t st = {};
+  if (canRunning) twai_get_status_info(&st);
+  Serial.printf("can: %s, frames=%lu missed=%lu idle=%lums autosleep=%s usb=%s\n",
+                canRunning ? "listen-only" : "STOPPED", (unsigned long)carState.frames,
+                (unsigned long)st.rx_missed_count, (unsigned long)(millis() - lastActivityMs),
+                autoSleep ? "on" : "off", HWCDC::isPlugged() ? "host" : "none");
+  Serial.printf("car: power=%s security=%s\n", car::powerModeName(carState.powerMode),
+                car::securityName(carState.security));
+  for (int i = 0; i < car::DOOR_COUNT; i++) {
+    const int8_t o = carState.doorOpen[i], u = carState.unlocked[i];
+    Serial.printf("car: %-10s %-7s %s\n", car::DOOR_NAMES[i], o < 0 ? "?" : (o ? "OPEN" : "closed"),
+                  u < 0 ? "?" : (u ? "unlocked" : "locked"));
+  }
+}
+
+// ------------------------------------------------------------- deep sleep --
+static void enterDeepSleep() {
+  Serial.println("sleep: fading out");
+  for (int i = 0; i < 4; i++) {
+    fadeFrom[i] = level[i];
+    fadeTo[i] = 0.0f;
+  }
+  fadeStartMs = millis();
+  fadeDurMs = 1000;
+  fading = true;
+  while (fading) {
+    serviceFade();
+    delay(4);
+  }
+  saveNow();
+  canEnd();
+
+  // Bus woke up during the fade? Stay awake.
+  pinMode(PIN_CAN_RX, INPUT_PULLUP);
+  delay(2);
+  bool busActive = false;
+  for (uint32_t t0 = millis(); millis() - t0 < 50 && !busActive;) busActive = digitalRead(PIN_CAN_RX) == LOW;
+  if (busActive) {
+    Serial.println("sleep: cancelled, CAN bus active");
+    canRunning = canBegin();
+    applyState(target, Source::Boot, 500);
+    lastActivityMs = millis();
+    return;
+  }
+
+  // Hold the MOSFET gates low and the status LED off through deep sleep.
+  for (int i = 0; i < 4; i++) {
+    ledcDetach(CH_PINS[i]);
+    pinMode(CH_PINS[i], OUTPUT);
+    digitalWrite(CH_PINS[i], LOW);
+    gpio_hold_en((gpio_num_t)CH_PINS[i]);
+  }
+  digitalWrite(PIN_STATUS_LED, HIGH);
+  gpio_hold_en((gpio_num_t)PIN_STATUS_LED);
+  gpio_deep_sleep_hold_en();
+
+  gpio_pullup_en(PIN_CAN_RX);
+  gpio_pulldown_dis(PIN_CAN_RX);
+  esp_deep_sleep_enable_gpio_wakeup(1ULL << PIN_CAN_RX, ESP_GPIO_WAKEUP_GPIO_LOW);
+  Serial.printf("sleep: deep sleep, wake when GPIO%d goes low\n", (int)PIN_CAN_RX);
+  Serial.flush();
+  delay(20);
+  esp_deep_sleep_start();
+}
+
+static void serviceSleep() {
+  if (bleActivity) {
+    bleActivity = false;
+    lastActivityMs = millis();
+  }
+  // A computer on USB keeps it awake, so flashing and the console keep working.
+  if (!autoSleep || HWCDC::isPlugged()) {
+    lastActivityMs = millis();
+    return;
+  }
+  if (millis() - lastActivityMs > SLEEP_AFTER_IDLE_MS) enterDeepSleep();
 }
 
 // ---------------------------------------------------------- serial console --
@@ -248,15 +400,29 @@ static void channelTest() {
 static void handleCommand(char *line) {
   LightState s = target;
   unsigned a, b, c, d;
+  lastActivityMs = millis();
   if (!strcmp(line, "?") || !strcmp(line, "status")) {
     printState(target);
+    printCar();
     return;
   } else if (!strcmp(line, "help")) {
-    Serial.println("commands: ?  on  off  c R G B W  b BRI  f MS  test  info");
+    Serial.println("commands: ?  on  off  c R G B W  b BRI  f MS  test  info  can  sleep  autosleep on|off");
+    return;
+  } else if (!strcmp(line, "can")) {
+    printCar();
+    return;
+  } else if (!strcmp(line, "sleep")) {
+    Serial.println("sleep: forced; ground GPIO4 or press RESET to wake (USB will disconnect)");
+    enterDeepSleep();
+    return;
+  } else if (!strcmp(line, "autosleep on") || !strcmp(line, "autosleep off")) {
+    autoSleep = !strcmp(line, "autosleep on");
+    Serial.printf("autosleep %s (not saved; on again after reset)\n", autoSleep ? "on" : "off");
     return;
   } else if (!strcmp(line, "info")) {
-    Serial.printf("%s %s, pins R%u G%u B%u W%u, PWM %luHz/%ubit\n", FW_NAME, FW_VERSION, CH_PINS[0], CH_PINS[1],
-                  CH_PINS[2], CH_PINS[3], (unsigned long)PWM_FREQ_HZ, PWM_BITS);
+    Serial.printf("%s %s, pins R%u G%u B%u W%u, PWM %luHz/%ubit, CAN RX GPIO%d 125k listen-only\n", FW_NAME,
+                  FW_VERSION, CH_PINS[0], CH_PINS[1], CH_PINS[2], CH_PINS[3], (unsigned long)PWM_FREQ_HZ, PWM_BITS,
+                  (int)PIN_CAN_RX);
     return;
   } else if (!strcmp(line, "test")) {
     channelTest();
@@ -318,6 +484,11 @@ void setup() {
   }
   pinMode(PIN_STATUS_LED, OUTPUT);
   digitalWrite(PIN_STATUS_LED, HIGH);
+  // Release the pin holds set before deep sleep (now that the pins are driven low).
+  for (int i = 0; i < 4; i++) gpio_hold_dis((gpio_num_t)CH_PINS[i]);
+  gpio_hold_dis((gpio_num_t)PIN_STATUS_LED);
+  gpio_deep_sleep_hold_dis();
+  bool wokeByCan = esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_GPIO;
 
   Serial.begin(115200);
   delay(200);
@@ -325,6 +496,10 @@ void setup() {
   for (int i = 0; i < 4; i++) {
     if (lastDuty[i] == -2) Serial.printf("ERROR: PWM attach failed on GPIO%u\n", CH_PINS[i]);
   }
+
+  Serial.printf("wake: %s\n", wokeByCan ? "CAN bus activity on GPIO4" : "power-on or reset");
+  canRunning = canBegin();
+  lastActivityMs = millis();
 
   prefs.begin("carlights", false);
   LightState s = loadState();
@@ -336,10 +511,12 @@ void setup() {
 
 void loop() {
   servicePendingWrite();
+  serviceCan();
   serviceSerial();
   serviceFade();
   serviceSave();
   serviceStatusLed();
+  serviceSleep();
   if (needAdvertise) {
     needAdvertise = false;
     delay(100);

@@ -65,3 +65,7 @@ Before I retested in the car, I mocked real CAN bus lines with an ESP32 sending 
 That's the build: OEM+ lighting, a read-only tap, and a car that never knows the lights are listening.
 
 *Hardware: ESP32-C3 SuperMini, SN65HVD230, FQP30N06L MOSFETs, RGBW 12V LED strips, low-quiescent 3.3V buck regulator, capacitors, resistors and diodes*
+
+<p align="center">
+  <img src="assets/footwell.jpeg" alt="LED strip installed in the footwell" width="440">
+</p>

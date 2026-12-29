@@ -1,6 +1,6 @@
 name: CarLights
 options:
-  bundleIdPrefix: com.rawporkchop
+  bundleIdPrefix: com.oliverkl
   deploymentTarget:
     iOS: "26.0"
   createIntermediateGroups: true
@@ -30,7 +30,7 @@ targets:
           - UIInterfaceOrientationPortrait
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.rawporkchop.carlights
+        PRODUCT_BUNDLE_IDENTIFIER: com.oliverkl.carlights
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         TARGETED_DEVICE_FAMILY: "1"
         GENERATE_INFOPLIST_FILE: NO

@@ -268,9 +268,9 @@ open CarLights.xcodeproj
 and fills in sample actions. Add `-expand` to open the first card, `-animdemo` to open and close it in a loop, `-asleep` to
 show an unreachable board, or `-loading` to show the shimmering skeleton.
 
-**TestFlight** (team 7Q2UN5YS5T, bundle ID `com.rawporkchop.carlights`):
+**TestFlight** (team 7Q2UN5YS5T, bundle ID `com.oliverkl.carlights`):
 1. In App Store Connect, go to My Apps → + → New App: iOS, bundle ID
-   `com.rawporkchop.carlights`. You can first register the bundle ID by
+   `com.oliverkl.carlights`. You can first register the bundle ID by
    building to your phone in Xcode once.
 2. In Xcode, choose the "Any iOS Device" destination, then Product → Archive →
    Distribute App → App Store Connect → Upload.

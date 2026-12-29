@@ -1,279 +1,67 @@
-# CarLights
+# OEM+ Footwell Lighting for an 11th-Gen Civic Si
 
-An RGBW LED strip controller for the car: an ESP32-C3 SuperMini running
-`firmware/`, controlled over Bluetooth LE by the iPhone app in `ios/`.
+_My Project for Winter Break 2026-27._
 
-BLE rather than Wi-Fi because wireless CarPlay already uses the iPhone's
-Wi-Fi. BLE runs alongside it, so the phone can drive CarPlay and the lights at
-the same time.
+I wanted OEM+ footwell lights in my 11th-gen Honda Civic Si. If anyone has been in the Si, they would know its pitch black in there. And it does not help that I have dark tints.
 
-## Wiring
+<p align="center">
+  <img src="assets/board.jpeg" alt="Project board" width="248">
+  &nbsp;
+  <img src="assets/ledstrips.jpeg" alt="LED strips" width="440">
+</p>
 
-| Channel | GPIO | MOSFET drives      |
-|---------|------|--------------------|
-| Red     | 10   | strip R (−)        |
-| Green   | 7    | strip G (−)        |
-| Blue    | 20   | strip B (−)        |
-| White   | 6    | strip W (−)        |
+## A brief introduction
 
-- **MOSFETs:** one logic-level N-channel MOSFET per channel, switching the
-  ground side.
-  - Pick one that is fully on with 3.3 V at the gate, such as an AO3400,
-    IRLML6244 or IRLB8721. A plain IRF/IRLZ44N is not a good choice.
-  - Wiring: gate ← GPIO through 100 Ω, plus 10 kΩ from gate to source;
-    source → ground; drain → the strip's colour wire.
-- **Strip power:** strip `+12V` goes to fused car 12 V (fuse sized for the
-  strip).
-- **Board power:** power the board from 5 V supplied by an automotive-rated
-  12 V→5 V buck converter, into the 5V pin or USB. Car 12 V reads 14.4 V while
-  the engine runs and spikes higher, so never feed it to the board directly.
-- **Ground:** the board, the buck converter and the MOSFET sources share one
-  ground.
-- **Pins to leave alone** (GPIO4 is CAN RXD and GPIO21 is the unconnected
-  CAN TX placeholder, see below):
-  - GPIO8 is the onboard LED, which the firmware uses for status.
-  - GPIO9 is the BOOT button.
-  - GPIO18 and GPIO19 carry USB.
+My previous mechanic experience on cars was on my 1985 Volvo 245. That car is old, and it does not have any _real_ interface to talk to the ECU. My projects were primarily mechanical. (R12 AC from scratch, idle control valve, etc). My first thought, then, was to hook relays and fader modules to the dome-light, so that my footwell LEDs would turn on when I opened the door. My dad, confused to what I was doing, walked in and asked why a CS major was working with analog.
 
-The status LED blinks briefly every 2 s while the board is advertising and
-stays off while a phone is connected.
+## The part where things went wrong
 
-### Car CAN bus (receive only) and sleep
+I want to be honest about this section, because it's the part worth reading.
 
-| Transceiver pin | Goes to |
-|---|---|
-| CANH / CANL | car B-CAN H / L (125 kbit/s) |
-| RXD | GPIO4: CAN receive *and* deep-sleep wake |
-| TXD | **3.3 V**, not the ESP32, so the node can never drive the bus |
-| VCC / GND | board 3.3 V / GND (use a 3.3 V transceiver, or level-shift RXD) |
+### Mistake 1: the OBD port
 
-The CAN controller runs listen-only. The driver requires a TX pin, so it is
-given GPIO21, which must stay unconnected. In listen-only mode GPIO21 only ever
-outputs recessive (high). In listen-only
-mode it never sends frames, ACKs or error flags.
+<img src="assets/harness.jpeg" alt="Harness" width="150" align="right" hspace="12">Claude pointed me in the direction of using the CAN bus lines in the OBD-ii port, which I thought was a great idea. A digital car should use digital electronics. But I did not know that the OBD-ii port in the 11th-gen Civic Si was gateway filtered. So when I tried to skip steps and reading the bytes from the car, I recieved nothing. No packets. So I had to step back and make progress incrementally. I tried plugging raw wires into the OBD port but still nothing. I wrote python scripts to bypass _SavvyCan_, the software I was using, and still nothing.
 
-How it sleeps and wakes:
-1. **Sleeping:**
-   - Once no CAN frame, BLE write or serial command has arrived for 10 s, the
-     board fades the strip out over 1 s, saves its state and enters deep
-     sleep.
-   - The MOSFET gates are held low while it sleeps.
-   - It never sleeps while a computer is on its USB port, so flashing and the
-     serial console keep working. `autosleep off` also stops it from sleeping,
-     until the next reset.
-2. **Waking:**
-   - Only GPIO0–5 can wake the C3; this design uses GPIO4.
-   - While the car's bus sleeps, RXD idles high. The first frame after the car
-     wakes its bus (unlock, door, ACC) pulls GPIO4 low, and the C3 boots
-     within a few hundred ms.
-3. **After waking:** the board restores the saved colour, restarts CAN and
-   decodes power mode, doors, locks, security and fob presses. It prints each
-   change as `car: ...` on the serial console. `can` shows the current car
-   state.
+<br clear="right">
 
-If RXD is stuck low (an unpowered transceiver, or a short to GND), the board
-can't wake on CAN: a wake-on-low would fire immediately. In that case it prints
-a warning and sleeps with a 60 s timer wake instead. `can` shows the current
-level on GPIO4, which should read HIGH while the bus is idle.
+<img src="assets/canreader.jpeg" alt="CAN reading module" width="150" align="right" hspace="12">So what do you do when you can't read the information from the car? You sniff the data from inside it. Obviously, tapping into raw car communication lines is dangerous, so I thought that I would protect against harm by only using my CAN reader in read-only mode.
 
-Bench test: unplug USB from the computer and power the board some other way.
-Wait 10 s for it to sleep, then briefly connect GPIO4 to GND to wake it. You can
-also type `sleep` to force sleep; the USB serial port drops when it does.
+<br clear="right">
 
-`firmware/test/replay.cpp` runs the same decoder over sniffer CSV logs on the
-Mac:
+### Mistake 2: "silent mode" that wasn't
 
-```sh
-cd firmware/test
-c++ -std=c++17 -I ../carlights replay.cpp -o /tmp/replay
-/tmp/replay ../../../logs/driver_door.csv
-```
+Cutting into raw data lines, (which took forever to find with manual probing to find wires that matched the CAN voltage and resistance profile), I connected my CAN reader module and used _SavvyCan_ in read-only mode. But the moment that I established the connection, my car was bricked. I learned the hard way that in high-stakes scenarios, I cannot simply just trust that software does what it promises. My dash cluster filled with warning lights (yes, the check-engine light came on and my heart sunk). Luckily, it was temporary, and when I unplugged the module everything went back to normal. The silver-lining of that mishap was that I struck gold. I found the CAN lines!
 
-## Firmware
+So I read the CANable firmware source instead of trusting the command docs. The read-only command sets a monitoring mode, but the open command that comes after it **forces the controller back into normal mode** right before it starts. Silent mode, as written in that firmware version, never actually takes effect. 
 
-The firmware uses the Arduino core for ESP32 3.3.0, which the Arduino IDE
-installs, and its built-in BLE library (the NimBLE stack on the C3). There are
-no extra libraries.
+I forked and fixed the read-only flag in firmware, and added confirmation packets to visually verify that the board was in read-only mode (yes I was traumatized).
 
-```sh
-CLI="/Applications/Arduino IDE.app/Contents/Resources/app/lib/backend/resources/arduino-cli"
-FQBN=esp32:esp32:esp32c3:CDCOnBoot=cdc
-cd firmware
-"$CLI" compile --fqbn $FQBN --output-dir build carlights
-"$CLI" upload  --fqbn $FQBN -p /dev/cu.usbmodemXXXX carlights
-"$CLI" monitor -p /dev/cu.usbmodemXXXX -c baudrate=115200
-```
+> My verdict was that the CAN reader sent some sort of handshake packet to the CAN bus lines and caused a failed checksum, flagging all of the peripheral modules with error.
 
-If the upload can't find the board, hold BOOT, tap RESET, release BOOT, then
-upload again.
 
-**Behaviour:**
-- **PWM:** 2 kHz at 13 bits, with gamma 2.2 so that low brightness levels
-  stay smooth.
-- **Fades:** each change fades over the configured time. Fading happens in
-  perceptual space, so it looks even.
-- **Saved state:** the routine stack and the mode are saved to flash when they
-  arrive. After power-on or a wake from sleep, the board fades into whatever
-  routine is active.
+## The fix: read-only by hardware, not by promise
 
-**Serial console (115200):** type `help`. Commands:
-- `?` shows the routines and the car state.
-- `routines` lists the stack; active routines are marked `*`.
-- `mode auto|off` switches the mode.
-- `sim ...` fakes car state for bench tests (see below).
-- `can` shows the CAN status and the decoded car state.
-- `test` turns each channel on fully for 1 s, which checks the wiring.
-- `info` shows the firmware version and pin map.
-- `sleep` forces deep sleep; `autosleep on|off` turns automatic sleep on or off.
+After those two incidents, "the software says it won't transmit" wasn't good enough. The final design is **read-only in hardware**:
 
-## Routines, scenes and BLE protocol
+- The SN65HVD230 transceiver's **transmit pin (CTX) is tied directly to 3.3V**. That holds the transmitter in its recessive (idle) state permanently. Whatever the firmware does, the chip *physically cannot* drive the bus.
+- The transceiver board's **120Ω termination resistor is removed**, because the car's bus is already terminated at both ends.
+- The tap is a **short twisted pair**, landed on a screw terminal (TB2) so the wires are never strained on the module's pins.
 
-The board is the **source of truth**. It stores every scene, which scene is
-active, and the mode. Phones download all of it when they connect and upload
-only what you change. The board evaluates the active scene's routines by
-itself against the car's CAN data, so it works with no phone nearby.
+Before I retested in the car, I mocked real CAN bus lines with an ESP32 sending frames on a test bus, with the sniffer receiving them while the sender reported *no acknowledgement*. That's how you know a listener is truly silent.
 
-**Routines:**
-- **A routine** reads "while <trigger> is <state>, show <R G B W at
-  brightness>". It has an in-delay (how long the condition must hold first), an
-  out-delay (how long it stays after the condition stops) and a fade time.
-- **Priority:** each loop the board ticks every routine's timers, then walks
-  the stack from the top and shows the first active routine, skipping the rest.
-- **No active routine:** the strip fades to off.
-- **Code:** `firmware/carlights/routines.h` (routines) and
-  `firmware/carlights/scenes.h` (scenes and transfer), with host tests in
-  `firmware/test/routines_test.cpp`.
 
-| Trigger (source byte) | States (state byte) |
-|---|---|
-| 0 always | — |
-| 1 any door, 2 driver, 3 passenger, 4 rear-left, 5 rear-right | 0 open, 1 closed, 2 locked, 3 unlocked |
-| 6 power | 0 off, 1 accessory on (ACC/ON/running), 2 ignition on, 3 engine running |
-| 7 alarm | 0 armed, 1 disarmed |
+## What I'd tell someone starting this build
 
-For "any door", open and unlocked mean at least one door. Closed and locked
-mean all four (and all four known). Car data that isn't known yet never matches.
+1. **Listen before you talk, and on a car, never talk.** Make your CAN tap read-only *in hardware*. A software flag can be wrong, and mine was.
+2. **Don't trust a command name. Read the source** when the stakes are a moving vehicle.
+4. **Build incrementally.** A blink test that fails teaches you more than a full firmware that fails.
+5. **Leave yellow (SRS) connectors alone,** and do wiring with the car off.
+6. **Put the protection on before the cleverness.** A fuse, a TVS and a diode cost a few dollars.
+7. **Measure the parked current.** "It sleeps" and "it draws nothing" are different claims.
+8. **Test the thing you're shipping.** A test that exercises an older code path can pass while the new one is broken.
 
-**Bluetooth:** the board advertises as `CarLights` with the service
-`a919c11d-90bb-4000-b145-6d0291ecd904`.
+---
 
-| Characteristic | UUID | Format |
-|---|---|---|
-| control | `77628690-0961-4c2b-8ab8-d1d1d256ae35` | read, write, notify; 2 bytes: mode (0 off, 1 auto), active scene (0-based) |
-| scenes | `b5a65667-b8ed-487c-acd6-4317007ff3f6` | write with response, notify; chunked transfer, see below |
-| status | `8a2892eb-2905-4630-b61d-60323a45e787` | read, notify; 13 bytes, see below |
-| info | `db9d36d9-f57d-43c0-b5bd-8bffecb8ecc5` | read; firmware name, version, pins |
+That's the build: OEM+ lighting, a read-only tap, and a car that never knows the lights are listening.
 
-**Scene document:**
-- Byte 0: version (1).
-- Byte 1: number of scenes, n (1–9).
-- Then n scenes, each one byte k (0–16) followed by k 14-byte routines, encoded
-  as:
-  - source, state
-  - R, G, B, W
-  - brightness
-  - in-delay ms, out-delay ms, fade ms (each u16, little-endian)
-  - flags (bit 0 = enabled)
-
-**Upload** (phone to board), one write each:
-1. `01 len16`: begin.
-2. `02 off16 data…`: a chunk. Chunks must arrive in order.
-3. `03`: commit.
-
-The board validates the whole document, saves it and activates it. Any bad
-message leaves the old document in place.
-
-**Download** (board to phone): the phone writes `10 off16 max8`, and the board
-notifies `11 total16 off16 data…`, at most `max` bytes. Repeat until
-`off + len = total`.
-
-**Keepalive:** the app writes `20` to the scenes characteristic every 4 s
-while it is open in the foreground. The board sleeps 10 s after the last
-write, so it stays awake while you edit and can sleep once the app is closed.
-Before sleeping, the board disconnects the phone, so the app locks editing
-straight away.
-
-**Status** (13 bytes, notified at most 10 times a second, and only on change):
-
-| Byte | Contents |
-|---|---|
-| 0 | bit 0 = CAN frames in the last 2 s |
-| 1 | power mode (0xFF unknown) |
-| 2 | doors open: bits 0–3 = driver, passenger, rear-left, rear-right; bits 4–7 = known |
-| 3 | doors unlocked: same layout as byte 2 |
-| 4 | security (0xFF unknown) |
-| 5 | index of the routine shown (0xFF none) |
-| 6 | mode |
-| 7–10 | R, G, B, W shown |
-| 11 | brightness shown |
-| 12 | active scene |
-
-**Upgrading from 0.3.x:** firmware 0.4.0 turns the single routine stack saved
-by 0.3.x into scene 1.
-
-There is no pairing yet, so anyone nearby running a BLE app could change the
-lights.
-
-**Serial bench commands:** with no CAN bus, `sim` fakes the car state:
-- `sim driver open|closed|locked|unlocked`; the other doors are `passenger`,
-  `rl` and `rr`.
-- `sim power off|acc|on|run`
-- `sim alarm armed|disarmed`
-
-`routines` lists the stack and marks active routines with `*`. `mode auto|off`
-switches the mode.
-
-## iPhone app
-
-The app is SwiftUI with CoreBluetooth and Liquid Glass, for iOS 26 and later.
-The Xcode project is generated from `ios/project.yml`:
-
-```sh
-cd ios
-xcodegen generate
-open CarLights.xcodeproj
-```
-
-**The screen:**
-- **Header:** a glass power button switches between auto (follow the actions)
-  and off. While the board can't be reached (it's asleep, or out of range), the
-  button shows a moon and can't be pressed.
-- **Car:** a top-down car whose doors swing open, with a lock state beside each
-  door and the power mode below.
-- **Action stack:** the car and the stack scroll together. The cards are glass,
-  highest priority at the top.
-  - Long-press a card to drag it.
-  - Tap a card to edit its trigger, colour wheel, brightness, white, in-delay,
-    out-delay and fade.
-  - The ⋯ menu duplicates or deletes it.
-  - **Clear all**, at the top right of the stack, empties the scene after a
-    confirmation.
-- **Scenes:** a glass scene bar along the bottom, `− 1 2 … +`. It starts with
-  one scene.
-  - **+** adds a copy of the active scene.
-  - **−** removes the active scene after a confirmation.
-- **Background:** follows the colour the LEDs are showing, dimmed.
-
-**Syncing:**
-- On connect, the app downloads everything from the board. Until that finishes,
-  the stack shows a skeleton of the last-known scenes with a shimmer, adapted
-  from LIMIT/DAW's `ShimmerSweepOverlay`.
-- While the board is asleep or out of reach, it shows the skeleton without the
-  shimmer, and nothing can be edited.
-- Once synced, edits upload 0.3 s after you stop. Only the parts that changed
-  are sent: the scenes and/or the control.
-- The card the board is currently showing gets a glowing outline.
-
-**Demo mode:** for simulator screenshots, launching with `-demo` fakes a board
-and fills in sample actions. Add `-expand` to open the first card, `-animdemo` to open and close it in a loop, `-asleep` to
-show an unreachable board, or `-loading` to show the shimmering skeleton.
-
-**TestFlight** (team 7Q2UN5YS5T, bundle ID `com.rawporkchop.carlights`):
-1. In App Store Connect, go to My Apps → + → New App: iOS, bundle ID
-   `com.rawporkchop.carlights`. You can first register the bundle ID by
-   building to your phone in Xcode once.
-2. In Xcode, choose the "Any iOS Device" destination, then Product → Archive →
-   Distribute App → App Store Connect → Upload.
-3. In App Store Connect → TestFlight, add yourself as an internal tester once
-   the build has finished processing.
-4. Bump `CURRENT_PROJECT_VERSION` in `project.yml` for each new upload.
+*Hardware: ESP32-C3 SuperMini, SN65HVD230, FQP30N06L MOSFETs, RGBW 12V LED strips, low-quiescent 3.3V buck regulator, capacitors, resistors and diodes*

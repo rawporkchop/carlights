@@ -1,0 +1,4 @@
+[submodule "tools/canable2-fw"]
+	path = tools/canable2-fw
+	url = https://github.com/rawporkchop/canable2-fw.git
+	branch = silentfix

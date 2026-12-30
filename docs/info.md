@@ -120,6 +120,10 @@ upload again.
 - **Saved state:** the routine stack and the mode are saved to flash when they
   arrive. After power-on or a wake from sleep, the board fades into whatever
   routine is active.
+- **Edits don't restart routines (0.6.1):** when the app uploads a change, a
+  routine whose trigger, delays and on/off switch are unchanged keeps its
+  timers, even if it moved. Changing a colour or reordering cards doesn't cut
+  short an out delay or restart an in delay.
 
 **Serial console (115200):** type `help`. Commands:
 - `?` shows the routines and the car state.

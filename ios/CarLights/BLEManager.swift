@@ -23,6 +23,28 @@ final class BLEManager: NSObject, ObservableObject {
     @Published private(set) var status: CarStatus?
     @Published private(set) var firmwareInfo: String?
 
+    /// What decides when each routine is active (trigger, delays, enabled),
+    /// per scene, as the board has it. The status's routine index only maps
+    /// onto the app's cards while the app's list matches this.
+    @Published private(set) var boardTimings: [[[UInt8]]] = []
+    static func timing(_ wire: [UInt8]) -> [UInt8] { [wire[0], wire[1], wire[7], wire[8], wire[9], wire[10], wire[13]] }
+    private func publishBoardTimings() {
+        guard let d = boardDoc.map([UInt8].init), d.count >= 2 else { boardTimings = []; return }
+        var out: [[[UInt8]]] = []
+        var i = 2
+        for _ in 0..<Int(d[1]) {
+            guard i < d.count else { break }
+            let k = Int(d[i]); i += 1
+            var scene: [[UInt8]] = []
+            for _ in 0..<k where i + 14 <= d.count {
+                scene.append(Self.timing(Array(d[i..<i + 14])))
+                i += 14
+            }
+            out.append(scene)
+        }
+        if out != boardTimings { boardTimings = out }
+    }
+
     /// Why the app stopped trying to connect; nil while all is well.
     enum PairingProblem: Equatable {
         case failed     // wrong PIN, or pairing cancelled
@@ -98,7 +120,11 @@ final class BLEManager: NSObject, ObservableObject {
     private var keepalive: Timer?
     private var pingInFlight = false
 
+    /// Fake board for simulator screenshots ("-demo").
+    let isDemo: Bool
+
     init(demo: Bool = false) {
+        isDemo = demo
         super.init()
         if demo {
             let args = ProcessInfo.processInfo.arguments
@@ -313,6 +339,7 @@ final class BLEManager: NSObject, ObservableObject {
         guard let per = peripheral else { return }
         if queue.isEmpty {
             writing = false
+            publishBoardTimings()  // every write acknowledged: the board has this document
             if pending != nil { flushSync() }
             return
         }
@@ -348,6 +375,7 @@ final class BLEManager: NSObject, ObservableObject {
         downloading = false
         guard let presets = SceneDoc.decode(download) else { return }
         boardDoc = download
+        publishBoardTimings()
         onBoardState?(presets, nil, nil)
         finishSyncIfReady()
     }
@@ -400,6 +428,7 @@ final class BLEManager: NSObject, ObservableObject {
         download = Data()
         boardDoc = nil
         boardControl = nil
+        boardTimings = []
         gotControl = false
         synced = false
         status = nil

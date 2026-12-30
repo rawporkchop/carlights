@@ -153,6 +153,20 @@ class Routine {
   }
 
   bool active() const { return active_; }
+
+  // Same trigger and timing: what decides when it is active. The look and
+  // fade can change without disturbing that.
+  bool sameTiming(const Routine &o) const {
+    return when.source == o.when.source && when.state == o.when.state && inDelayMs == o.inDelayMs &&
+           outDelayMs == o.outDelayMs && enabled == o.enabled;
+  }
+  // Carry the timer state over from the routine this one replaces.
+  void adopt(const Routine &o) {
+    lastCond_ = o.lastCond_;
+    active_ = o.active_;
+    sinceMs_ = o.sinceMs_;
+  }
+
   void reset(uint32_t nowMs) {
     lastCond_ = false;
     active_ = false;
@@ -190,9 +204,23 @@ class Stack {
     Routine tmp[MAX_ROUTINES];
     for (uint8_t i = 0; i < in[0]; i++)
       if (!tmp[i].decode(in + 1 + i * ROUTINE_WIRE_LEN)) return false;
+    // A routine whose trigger and timing are unchanged keeps its timers, so
+    // editing one card (or reordering) doesn't restart the others: a routine
+    // holding through its out delay stays on, and in delays don't start over.
+    Routine old[MAX_ROUTINES];
+    bool used[MAX_ROUTINES] = {};
+    uint8_t oldCount = count_;
+    for (uint8_t j = 0; j < oldCount; j++) old[j] = items_[j];
     for (uint8_t i = 0; i < in[0]; i++) {
       items_[i] = tmp[i];
       items_[i].reset(nowMs);
+      for (uint8_t j = 0; j < oldCount; j++) {
+        if (!used[j] && tmp[i].sameTiming(old[j])) {
+          items_[i].adopt(old[j]);
+          used[j] = true;
+          break;
+        }
+      }
     }
     count_ = in[0];
     return true;

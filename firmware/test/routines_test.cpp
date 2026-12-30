@@ -57,6 +57,40 @@ int main() {
   car.powerMode = 0x09; CHECK(p.holds(car));
   p.state = POWER_OFF; CHECK(!p.holds(car));
 
+  // ---- re-uploads keep the timers of routines whose trigger and timing are unchanged
+  {
+    car::State c2;
+    Stack u;
+    auto a = stackBytes({R{SRC_DRIVER_DOOR, DOOR_OPEN, 255, 0, 0, 0, 200, 0, 0, 0xD0, 0x07, 100, 0, 1},
+                         R{SRC_ANY_DOOR, DOOR_UNLOCKED, 0, 0, 255, 0, 200, 0xF4, 0x01, 0, 0, 100, 0, 1}});
+    CHECK(u.deserialize(a.data(), a.size(), 0));
+    c2.doorOpen[car::DRIVER] = 1;
+    CHECK(u.update(c2, 10) == 0);
+    c2.doorOpen[car::DRIVER] = 0;
+    CHECK(u.update(c2, 100) == 0);  // holding through its 2 s out delay
+    // Colour change on routine 0: still holding, same timer.
+    auto b = stackBytes({R{SRC_DRIVER_DOOR, DOOR_OPEN, 0, 255, 0, 0, 200, 0, 0, 0xD0, 0x07, 100, 0, 1},
+                         R{SRC_ANY_DOOR, DOOR_UNLOCKED, 0, 0, 255, 0, 200, 0xF4, 0x01, 0, 0, 100, 0, 1}});
+    CHECK(u.deserialize(b.data(), b.size(), 200));
+    CHECK(u.update(c2, 300) == 0 && u.at(0).look.rgbw[1] == 255);
+    CHECK(u.update(c2, 2099) == 0);
+    CHECK(u.update(c2, 2100) == -1);  // out delay counted from the door closing, not the upload
+    // Reorder: the in-delay timer follows the routine to its new place.
+    c2.unlocked[car::DRIVER] = 1;
+    CHECK(u.update(c2, 3000) == -1);  // unlocked: 500 ms in delay starts
+    auto r = stackBytes({R{SRC_ANY_DOOR, DOOR_UNLOCKED, 0, 0, 255, 0, 200, 0xF4, 0x01, 0, 0, 100, 0, 1},
+                         R{SRC_DRIVER_DOOR, DOOR_OPEN, 0, 255, 0, 0, 200, 0, 0, 0xD0, 0x07, 100, 0, 1}});
+    CHECK(u.deserialize(r.data(), r.size(), 3300));
+    CHECK(u.update(c2, 3499) == -1);
+    CHECK(u.update(c2, 3500) == 0);  // 500 ms after unlocking, at its new index
+    // Changed timing starts fresh.
+    auto t2 = stackBytes({R{SRC_ANY_DOOR, DOOR_UNLOCKED, 0, 0, 255, 0, 200, 0xE8, 0x03, 0, 0, 100, 0, 1}});
+    CHECK(u.deserialize(t2.data(), t2.size(), 4000));
+    CHECK(u.update(c2, 4000) == -1);  // the board ticks within ms of an upload
+    CHECK(u.update(c2, 4999) == -1);
+    CHECK(u.update(c2, 5000) == 0);  // new 1000 ms in delay from the upload
+  }
+
   uint8_t buf[Stack::MAX_SERIALIZED];
   size_t n = s.serialize(buf);
   Stack t; CHECK(t.deserialize(buf, n, 0) && t.count() == 3 && t.at(0).outDelayMs == 2000);

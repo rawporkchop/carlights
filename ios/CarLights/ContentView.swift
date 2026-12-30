@@ -404,11 +404,18 @@ private struct ActionStack: View {
                         }
                 }
 
+                // The board's "routine n is on" only maps onto card n when it is
+                // reporting this scene and holds the same list (an edit may
+                // still be on its way).
+                let sel = store.selected
+                let boardHasThisList = ble.isDemo || ble.status?.activeScene == sel
+                    && sel < ble.boardTimings.count
+                    && ble.boardTimings[sel] == store.actions.map { BLEManager.timing($0.wire) }
                 ForEach($store.presets[store.selected].actions) { $action in
                     let id = action.id
                     let index = store.actions.firstIndex(where: { $0.id == id }) ?? 0
                     ActionCard(action: $action,
-                               isActive: ble.status?.activeIndex == index && store.autoMode,
+                               isActive: boardHasThisList && ble.status?.activeIndex == index && store.autoMode,
                                isExpanded: expanded == id,
                                toggle: { withAnimation(.spring(response: 0.42, dampingFraction: 0.88)) {
                                    expanded = expanded == id ? nil : id

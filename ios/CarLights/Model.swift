@@ -338,6 +338,8 @@ struct CarStatus: Equatable {
     var r: UInt8 = 0, g: UInt8 = 0, b: UInt8 = 0, w: UInt8 = 0, brightness: UInt8 = 0
     /// Seconds of quiet before the board sleeps (firmware 0.4.2+; nil before).
     var sleepSeconds: Int?
+    /// The scene activeIndex refers to (the board's active scene).
+    var activeScene: Int?
 
     init() {}
 
@@ -354,6 +356,7 @@ struct CarStatus: Equatable {
         activeIndex = d[5] == 0xFF ? nil : Int(d[5])
         autoMode = d[6] == 1
         r = d[7]; g = d[8]; b = d[9]; w = d[10]; brightness = d[11]
+        if d.count >= 13 { activeScene = Int(d[12]) }
         if d.count >= 15 { sleepSeconds = Int(d[13]) | Int(d[14]) << 8 }
     }
 
@@ -391,6 +394,7 @@ struct CarStatus: Equatable {
         s.r = UInt8(rgb.r * 255); s.g = UInt8(rgb.g * 255); s.b = UInt8(rgb.b * 255)
         s.w = UInt8(c.white * 255); s.brightness = 255
         s.sleepSeconds = 60
+        s.activeScene = 0
         return s
     }()
 }

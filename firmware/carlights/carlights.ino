@@ -11,7 +11,8 @@
 // Car CAN (B-CAN, 125 kbit/s) is received, never transmitted:
 //   transceiver RXD -> GPIO4 (CAN receive and deep-sleep wake)
 //   transceiver TXD -> tied to 3.3 V, not connected to the ESP32
-// The board deep-sleeps once the bus has been idle for 60 s, and the first
+// The board deep-sleeps once the bus has been idle for a while (60 s by
+// default, 10 s to 5 min, set from the app), and the first
 // frame after the car wakes its bus (unlock, door, ACC) pulls GPIO4 low and
 // wakes it again. It never sleeps while a computer is on its USB port.
 //
@@ -59,7 +60,14 @@ static const gpio_num_t PIN_CAN_RX = GPIO_NUM_4;
 // The driver insists on a TX pin. GPIO21 is left unconnected: in listen-only
 // mode the controller only ever outputs recessive (high) on it.
 static const gpio_num_t PIN_CAN_TX_UNUSED = GPIO_NUM_21;
-static const uint32_t SLEEP_AFTER_IDLE_MS = 60000;
+// Idle time before deep sleep, set from the app (scenes op 0x30) and kept in
+// flash. The board enforces the range, so no write can keep it awake for long.
+static const uint16_t SLEEP_DEFAULT_S = 60;
+static const uint16_t SLEEP_MIN_S = 10;
+static const uint16_t SLEEP_MAX_S = 300;
+static uint16_t sleepAfterIdleS = SLEEP_DEFAULT_S;
+// (a lambda, not a function: Arduino would put its generated prototypes here)
+static auto clampSleep = [](uint32_t s) -> uint16_t { return s < SLEEP_MIN_S ? SLEEP_MIN_S : s > SLEEP_MAX_S ? SLEEP_MAX_S : s; };
 // CAN bit stuffing limits a dominant (low) run to ~17 bits (136 us at 125k),
 // so RXD low for longer than this is a wiring fault, not traffic.
 static const uint32_t CAN_STUCK_LOW_US = 2000;
@@ -238,8 +246,8 @@ static void printRoutines() {
 // [2] doors open: bits0-3 driver,pass,RL,RR; bits4-7 known
 // [3] doors unlocked: same layout  [4] security (0xFF unknown)
 // [5] routine shown (0xFF none)  [6] mode  [7..10] R G B W  [11] brightness
-// [12] active scene
-static const size_t STATUS_LEN = 13;
+// [12] active scene  [13..14] sleep-after-idle seconds, little endian
+static const size_t STATUS_LEN = 15;
 
 static void buildStatus(uint8_t *b) {
   b[0] = (canRunning && carState.frames && millis() - lastFrameMs < 2000) ? 0x01 : 0x00;
@@ -255,6 +263,8 @@ static void buildStatus(uint8_t *b) {
   memcpy(b + 7, shownLook.rgbw, 4);
   b[11] = shownLook.brightness;
   b[12] = activeScene;
+  b[13] = sleepAfterIdleS & 0xFF;
+  b[14] = sleepAfterIdleS >> 8;
 }
 
 static void serviceStatus() {
@@ -331,6 +341,12 @@ static void serviceBle() {
       } else {
         Serial.println("ble: bad download request");
       }
+    } else if (m.len == 3 && m.data[0] == 0x30) {
+      // Sleep-after-idle seconds (little endian). Clamped, saved, and echoed
+      // in the status, so the app shows what the board really uses.
+      sleepAfterIdleS = clampSleep(m.data[1] | (m.data[2] << 8));
+      prefs.putUShort("sleep", sleepAfterIdleS);
+      Serial.printf("ble: sleep after %u s idle\n", sleepAfterIdleS);
     } else {
       scenes::Upload::Result r = upload.message(m.data, m.len);
       if (r == scenes::Upload::COMMITTED) {
@@ -436,10 +452,10 @@ static void printCar() {
   twai_status_info_t st = {};
   if (canRunning) twai_get_status_info(&st);
   if (canError[0]) Serial.printf("can: last error: %s\n", canError);
-  Serial.printf("can: %s, frames=%lu missed=%lu idle=%lums autosleep=%s usb=%s\n",
+  Serial.printf("can: %s, frames=%lu missed=%lu idle=%lums autosleep=%s after %us usb=%s\n",
                 canRunning ? "listen-only" : "STOPPED", (unsigned long)carState.frames,
                 (unsigned long)st.rx_missed_count, (unsigned long)(millis() - lastActivityMs),
-                autoSleep ? "on" : "off", HWCDC::isPlugged() ? "host" : "none");
+                autoSleep ? "on" : "off", sleepAfterIdleS, HWCDC::isPlugged() ? "host" : "none");
   Serial.printf("can: GPIO%d reads %s\n", (int)PIN_CAN_RX, digitalRead(PIN_CAN_RX) ? "HIGH" : "LOW");
   Serial.printf("car: power=%s security=%s\n", car::powerModeName(carState.powerMode),
                 car::securityName(carState.security));
@@ -538,7 +554,7 @@ static void serviceSleep() {
     lastActivityMs = millis();
     return;
   }
-  if (millis() - lastActivityMs > SLEEP_AFTER_IDLE_MS) enterDeepSleep();
+  if (millis() - lastActivityMs > (uint32_t)sleepAfterIdleS * 1000) enterDeepSleep();
 }
 
 // ---------------------------------------------------------- serial console --
@@ -677,6 +693,7 @@ void setup() {
   lastActivityMs = millis();
 
   prefs.begin("carlights", false);
+  sleepAfterIdleS = clampSleep(prefs.getUShort("sleep", SLEEP_DEFAULT_S));
   loadScenes();
   setupBle();
 }

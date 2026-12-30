@@ -110,13 +110,49 @@ private struct Header: View {
         HStack(alignment: .center) {
             Text("oliverkl")
                 .font(.largeTitle.weight(.bold))
-                .contextMenu {
-                    Button("Forget board", systemImage: "xmark.circle", role: .destructive) { ble.forgetDevice() }
-                }
             Spacer()
+            BoardMenu()
             PowerButton()
         }
     }
+}
+
+/// Board settings: how long it stays awake once the car goes quiet.
+private struct BoardMenu: View {
+    @EnvironmentObject private var ble: BLEManager
+    static let choices = [10, 30, 60, 120, 300]
+
+    var body: some View {
+        let current = ble.status?.sleepSeconds
+        Menu {
+            if let current {
+                Picker(selection: Binding(get: { current }, set: { ble.setSleep(seconds: $0) })) {
+                    ForEach(Self.choices, id: \.self) { Text(Self.label($0)).tag($0) }
+                } label: {
+                    Label("Sleep after", systemImage: "moon.zzz")
+                    Text("Once the car goes quiet")
+                }
+                .pickerStyle(.menu)
+            } else {
+                Text(ble.synced ? "Update the board firmware to change sleep" : "Board asleep")
+            }
+            Divider()
+            Button("Forget board", systemImage: "xmark.circle", role: .destructive) { ble.forgetDevice() }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.85))
+                .frame(width: 52, height: 52)
+                .contentShape(Circle())
+        }
+        // the same Liquid Glass circle as the power button, not the menu's own chrome
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .glassEffect(.regular.tint(.white.opacity(0.18)).interactive(), in: .circle)
+        .accessibilityLabel("Board settings")
+    }
+
+    static func label(_ s: Int) -> String { s < 60 ? "\(s) seconds" : s == 60 ? "1 minute" : "\(s / 60) minutes" }
 }
 
 /// Auto / off. While the board can't be reached (deep sleep turns its radio

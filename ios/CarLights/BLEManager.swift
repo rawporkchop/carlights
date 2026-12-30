@@ -97,6 +97,15 @@ final class BLEManager: NSObject, ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: work)
     }
 
+    /// How long the board stays awake after the car goes quiet. The board
+    /// clamps it to 10 s...5 min and reports what it uses in its status.
+    func setSleep(seconds: Int) {
+        guard synced, let sc = scenesChar else { return }
+        let s = UInt16(clamping: seconds)
+        queue.append((sc, Data([0x30, UInt8(s & 0xFF), UInt8(s >> 8)])))
+        if !writing && !pingInFlight { writeNext() }
+    }
+
     func forgetDevice() {
         UserDefaults.standard.removeObject(forKey: savedKey)
         let old = peripheral
@@ -324,7 +333,7 @@ extension BLEManager: CBPeripheralDelegate {
         if pingInFlight {
             // Pings only go out with nothing else in flight, so this is its reply.
             pingInFlight = false
-            if pending != nil { flushSync() }
+            if pending != nil { flushSync() } else if !queue.isEmpty && !writing { writeNext() }
             return
         }
         if downloading { return }  // download requests: the reply arrives as a notification

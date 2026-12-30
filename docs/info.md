@@ -54,7 +54,8 @@ mode it never sends frames, ACKs or error flags.
 
 How it sleeps and wakes:
 1. **Sleeping:**
-   - Once no CAN frame, BLE write or serial command has arrived for 10 s, the
+   - Once no CAN frame, BLE write or serial command has arrived for the sleep
+     time (60 s by default; 10 s to 5 min, set in the app's ⋯ menu), the
      board fades the strip out over 1 s, saves its state and enters deep
      sleep.
    - The MOSFET gates are held low while it sleeps.
@@ -77,7 +78,7 @@ a warning and sleeps with a 60 s timer wake instead. `can` shows the current
 level on GPIO4, which should read HIGH while the bus is idle.
 
 Bench test: unplug USB from the computer and power the board some other way.
-Wait 10 s for it to sleep, then briefly connect GPIO4 to GND to wake it. You can
+Wait for the sleep time (60 s by default) for it to sleep, then briefly connect GPIO4 to GND to wake it. You can
 also type `sleep` to force sleep; the USB serial port drops when it does.
 
 `firmware/test/replay.cpp` runs the same decoder over sniffer CSV logs on the
@@ -161,7 +162,7 @@ mean all four (and all four known). Car data that isn't known yet never matches.
 |---|---|---|
 | control | `77628690-0961-4c2b-8ab8-d1d1d256ae35` | read, write, notify; 2 bytes: mode (0 off, 1 auto), active scene (0-based) |
 | scenes | `b5a65667-b8ed-487c-acd6-4317007ff3f6` | write with response, notify; chunked transfer, see below |
-| status | `8a2892eb-2905-4630-b61d-60323a45e787` | read, notify; 13 bytes, see below |
+| status | `8a2892eb-2905-4630-b61d-60323a45e787` | read, notify; 15 bytes, see below |
 | info | `db9d36d9-f57d-43c0-b5bd-8bffecb8ecc5` | read; firmware name, version, pins |
 
 **Scene document:**
@@ -188,12 +189,17 @@ notifies `11 total16 off16 data…`, at most `max` bytes. Repeat until
 `off + len = total`.
 
 **Keepalive:** the app writes `20` to the scenes characteristic every 4 s
-while it is open in the foreground. The board sleeps 10 s after the last
-write, so it stays awake while you edit and can sleep once the app is closed.
+while it is open in the foreground. The board sleeps once the sleep time has
+passed since the last write, so it stays awake while you edit and can sleep once the app is closed.
 Before sleeping, the board disconnects the phone, so the app locks editing
 straight away.
 
-**Status** (13 bytes, notified at most 10 times a second, and only on change):
+**Sleep time:** the app writes `30 s16` to the scenes characteristic: the
+seconds of quiet before the board sleeps, little-endian. The board clamps it to
+10–300 s, saves it in flash and reports the value it uses in status bytes
+13–14. Firmware before 0.4.2 sends a 13-byte status and has a fixed 10 s.
+
+**Status** (15 bytes, notified at most 10 times a second, and only on change):
 
 | Byte | Contents |
 |---|---|
@@ -207,6 +213,7 @@ straight away.
 | 7–10 | R, G, B, W shown |
 | 11 | brightness shown |
 | 12 | active scene |
+| 13–14 | sleep time in seconds, little-endian |
 
 **Upgrading from 0.3.x:** firmware 0.4.0 turns the single routine stack saved
 by 0.3.x into scene 1.

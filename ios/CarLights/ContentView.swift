@@ -4,20 +4,50 @@ struct ContentView: View {
     @EnvironmentObject private var store: Store
     @EnvironmentObject private var ble: BLEManager
     @State private var expanded: UUID?
+    @State private var demo = DemoMode()
+    @State private var scroll = ScrollDepth()
+    @State private var carTap: CarTap?
+    @State private var screen: CGRect = .zero
+
+    /// What the car and background show: the live board, or the demo car.
+    private var carStatus: CarStatus? { demo.on ? demo.status : ble.status }
 
     private var ledColor: Color? {
-        guard let s = ble.status, s.isLit else { return nil }
+        guard let s = carStatus, s.isLit else { return nil }
         return s.color
     }
 
     var body: some View {
         ZStack {
-            Background(color: ledColor)
+            AppBackground(color: ledColor)
+                .background {
+                    Color.clear.ignoresSafeArea()
+                        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { screen = $0 }
+                }
+            // The car never moves (no re-layout of the 3D view while scrolling):
+            // it sits behind the scroll view, and scrolling only dims it.
             VStack(spacing: 0) {
                 Header()
                     .padding(.horizontal, 20)
                     .padding(.top, 8)
-                ActionStack(expanded: $expanded, glow: ledColor)
+                    .hidden()
+                // "-no3d": leave the 3D car out (to compare scrolling performance)
+                if ProcessInfo.processInfo.arguments.contains("-no3d") {
+                    Color.clear.frame(height: CarView.height)
+                } else {
+                    CarView(status: carStatus, glow: ledColor,
+                            onDoorTap: demo.on ? { demo.toggleDoor($0) } : nil, tap: carTap, screen: screen)
+                        .frame(height: CarView.height)
+                        .padding(.horizontal, 12)
+                }
+                Spacer(minLength: 0)
+            }
+            ScrollDim(scroll: scroll)
+            VStack(spacing: 0) {
+                Header()
+                    .padding(.horizontal, 20)
+                    .padding(.top, 8)
+                ActionStack(expanded: $expanded, glow: ledColor, scroll: scroll, carTap: $carTap)
             }
         }
         .safeAreaInset(edge: .bottom) {
@@ -26,6 +56,8 @@ struct ContentView: View {
                 .padding(.bottom, 4)
         }
         .animation(.easeInOut(duration: 0.6), value: ble.status)
+        .animation(.linear(duration: 0.06), value: demo.status)
+        .environment(demo)
         .onAppear {
             if ProcessInfo.processInfo.arguments.contains("-expand") { expanded = store.actions.first?.id }
         }
@@ -40,9 +72,30 @@ struct ContentView: View {
     }
 }
 
+// MARK: - Scroll dimming
+
+/// The scroll offset, in a reference the scroll view writes and only the dim
+/// layer reads, so scrolling doesn't re-evaluate the rest of the screen.
+@MainActor @Observable
+final class ScrollDepth {
+    var offset: CGFloat = 0
+}
+
+/// Darkens the car and background as the actions scroll up over them.
+private struct ScrollDim: View {
+    static let range: CGFloat = 240
+    let scroll: ScrollDepth
+    var body: some View {
+        Color.black
+            .opacity(0.72 * scroll.offset / Self.range)
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
+    }
+}
+
 // MARK: - Background follows the LEDs, dimmed so content stays readable
 
-private struct Background: View {
+struct AppBackground: View {
     let color: Color?
 
     var body: some View {
@@ -66,12 +119,13 @@ private struct Header: View {
 
     var body: some View {
         HStack(alignment: .center) {
-            Text("CarLights")
+            Text("oliverkl")
                 .font(.largeTitle.weight(.bold))
                 .contextMenu {
                     Button("Forget board", systemImage: "xmark.circle", role: .destructive) { ble.forgetDevice() }
                 }
             Spacer()
+            DemoToggle()
             PowerButton()
         }
     }
@@ -109,17 +163,47 @@ private struct PowerButton: View {
 private struct ActionStack: View {
     @EnvironmentObject private var store: Store
     @EnvironmentObject private var ble: BLEManager
+    @Environment(DemoMode.self) private var demo
     @Binding var expanded: UUID?
     let glow: Color?
+    let scroll: ScrollDepth
+    @Binding var carTap: CarTap?
     @State private var confirmClear = false
     @State private var dragging: UUID?
 
     var body: some View {
         ScrollView {
             VStack(spacing: 12) {
-                CarView(status: ble.status, glow: glow)
-                    .frame(height: 255)
+                // A window onto the car behind; taps here go to its doors.
+                Color.clear
+                    .frame(height: CarView.height)
                     .padding(.horizontal, -4)
+                    .overlay {
+                        GeometryReader { geo in
+                            Color.clear
+                                .contentShape(Rectangle())
+                                .task {
+                                    // "-tap x,y": a tap at that unit point after load (simulator tests)
+                                    let args = ProcessInfo.processInfo.arguments
+                                    guard let i = args.firstIndex(of: "-tap"), i + 1 < args.count else { return }
+                                    let v = args[i + 1].split(separator: ",").compactMap { Double($0) }
+                                    guard v.count == 2 else { return }
+                                    try? await Task.sleep(for: .seconds(4))
+                                    carTap = CarTap(point: CGPoint(x: v[0], y: v[1]), aspect: geo.size.width / geo.size.height)
+                                }
+                                .onTapGesture(coordinateSpace: .local) { p in
+                                    guard demo.on else { return }
+                                    carTap = CarTap(point: CGPoint(x: p.x / geo.size.width, y: p.y / geo.size.height),
+                                                    aspect: geo.size.width / geo.size.height)
+                                }
+                        }
+                    }
+
+                if demo.on {
+                    @Bindable var demo = demo
+                    HueSlider(hue: $demo.hue)
+                        .transition(.blurReplace)
+                }
 
                 if ble.synced {
                     liveStack
@@ -131,8 +215,15 @@ private struct ActionStack: View {
             .padding(.bottom, 12)
             .animation(.snappy, value: dragging)
             .animation(.easeInOut(duration: 0.35), value: ble.synced)
+            .animation(.snappy, value: demo.on)
+        }
+        // clamped to the dimming range: once fully dimmed, scrolling updates nothing
+        .onScrollGeometryChange(for: CGFloat.self) { min(ScrollDim.range, max(0, $0.contentOffset.y + $0.contentInsets.top)) } action: { _, y in
+            scroll.offset = y
         }
         .scrollIndicators(.hidden)
+        // "-scrolltest": start scrolled down (simulator screenshots)
+        .defaultScrollAnchor(ProcessInfo.processInfo.arguments.contains("-scrolltest") ? .center : .top)
         // A drop outside any card still ends the drag.
         .onDrop(of: [.text], delegate: EndDrag(dragging: $dragging))
     }
@@ -154,7 +245,7 @@ private struct ActionStack: View {
                     .font(.subheadline.weight(.semibold))
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
-                    .glassEffect(.regular, in: .capsule)
+                    .cardBlur(in: .capsule)
             }
             ForEach(cached) { a in
                 ActionCard(action: .constant(a), isActive: false, isExpanded: false,
@@ -178,7 +269,7 @@ private struct ActionStack: View {
                         .foregroundStyle(.white.opacity(store.actions.isEmpty ? 0.3 : 0.85))
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
-                        .glassEffect(.regular.interactive(), in: .capsule)
+                        .cardBlur(in: .capsule)       // same blur as the cards
                         .buttonStyle(.plain)
                         .disabled(store.actions.isEmpty)
                         .confirmationDialog("Clear all actions in this scene?", isPresented: $confirmClear,
@@ -222,7 +313,7 @@ private struct ActionStack: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 22))
+                    .cardBlur(in: RoundedRectangle(cornerRadius: 22))
                     .accessibilityLabel("Add action")
                 }
     }

@@ -307,7 +307,8 @@ extension BLEManager: CBPeripheralDelegate {
         guard error == nil, let data = c.value else { return }
         switch c.uuid {
         case Self.statusUUID:
-            if let s = CarStatus(data: data) { status = s }
+            // Only publish real changes: every publish refreshes the whole UI.
+            if let s = CarStatus(data: data), s != status { status = s }
         case Self.controlUUID:
             handleControl(data)
         case Self.scenesUUID:

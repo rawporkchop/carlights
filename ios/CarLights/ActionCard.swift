@@ -27,14 +27,13 @@ struct ActionCard: View {
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .topLeading)
         .clipShape(.rect(cornerRadius: 24))
-        .glassEffect(.regular.tint(Color.black.opacity(0.25)), in: .rect(cornerRadius: 24))
+        .cardBlur(in: RoundedRectangle(cornerRadius: 24), outline: false)   // the border overlay follows
         .overlay {
             RoundedRectangle(cornerRadius: 24)
                 .strokeBorder(isActive ? action.swatch.opacity(0.9) : Color.white.opacity(0.12),
                               lineWidth: isActive ? 2 : 1)
         }
         .overlay { if showsLoadingShimmer { ShimmerSweepOverlay(cornerRadius: 24) } }
-        .shadow(color: isActive ? action.swatch.opacity(0.5) : .clear, radius: 14)
         .animation(.easeInOut(duration: 0.3), value: isActive)
     }
 
@@ -45,7 +44,15 @@ struct ActionCard: View {
                 .fill(redaction.isEmpty ? action.swatch.opacity(0.35 + 0.65 * action.brightness) : Color.white.opacity(0.14))
                 .frame(width: 28, height: 28)
                 .overlay(Circle().strokeBorder(.white.opacity(0.35), lineWidth: 1))
-                .shadow(color: redaction.isEmpty ? action.swatch.opacity(0.7 * action.brightness) : .clear, radius: 8)
+                // halo as a gradient, not a shadow: shadows re-render off screen every scroll frame
+                .background {
+                    if redaction.isEmpty {
+                        Circle()
+                            .fill(RadialGradient(colors: [action.swatch.opacity(0.6 * action.brightness), .clear],
+                                                 center: .center, startRadius: 10, endRadius: 24))
+                            .frame(width: 48, height: 48)
+                    }
+                }
 
             HStack(spacing: 6) {
                 Text("while").foregroundStyle(.secondary)
@@ -180,5 +187,16 @@ struct ColorWheel: View {
         .accessibilityElement()
         .accessibilityLabel("Colour")
         .accessibilityValue("Hue \(Int(hue * 360)) degrees, saturation \(Int(saturation * 100)) percent")
+    }
+}
+
+extension View {
+    /// The action cards' surface: a plain blur with a dark tint and a thin
+    /// outline. Not Liquid Glass: no refraction to recompute while scrolling.
+    func cardBlur<S: InsettableShape>(in shape: S, outline: Bool = true) -> some View {
+        self
+            .background(Color.black.opacity(0.25), in: shape)
+            .background(.ultraThinMaterial, in: shape)
+            .overlay { if outline { shape.strokeBorder(.white.opacity(0.12), lineWidth: 1) } }
     }
 }

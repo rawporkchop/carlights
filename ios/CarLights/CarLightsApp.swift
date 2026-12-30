@@ -6,6 +6,7 @@ struct CarLightsApp: App {
     private static let demo = ProcessInfo.processInfo.arguments.contains("-demo")
     @StateObject private var store = Store(demo: CarLightsApp.demo)
     @StateObject private var ble = BLEManager(demo: CarLightsApp.demo)
+    @Environment(\.scenePhase) private var phase
 
     var body: some Scene {
         WindowGroup {
@@ -22,6 +23,7 @@ struct CarLightsApp: App {
                 .onChange(of: store.presets) { sync() }
                 .onChange(of: store.selected) { sync() }
                 .onChange(of: store.autoMode) { sync() }
+                .onChange(of: phase) { _, p in if p != .active { store.saveNow() } }
         }
     }
 

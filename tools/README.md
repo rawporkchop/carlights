@@ -13,6 +13,7 @@ Everything used to build and check this project, apart from the firmware and app
 | [`canable2-fw/`](canable2-fw) | **CANable 2.0 "silentfix" firmware**, a git submodule of [rawporkchop/canable2-fw](https://github.com/rawporkchop/canable2-fw) on branch `silentfix`. Fixes silent mode, confirms every command, adds a `?` status command, and in the `READONLY` build refuses every transmit command. Also holds the sniffing tools listed below. |
 | [`canable-firmware/`](canable-firmware) | The exact binary on the CANable used for this build (read-only build of commit `42d5066`), with its SHA-256. |
 | [`ble_roundtrip.swift`](ble_roundtrip.swift) | Mac check of the board's Bluetooth scenes protocol. It saves the board's scenes, uploads test scenes, checks they read back byte for byte and that scene 2 stays selected, then restores the originals. |
+| [`civic-model/`](civic-model) | Blender scripts that build the app's 3D car and its floor reflection from the free Sketchfab Civic (CC BY 4.0, credited there). |
 
 After cloning, fetch the submodule with:
 

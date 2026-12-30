@@ -299,7 +299,20 @@ final class Store: ObservableObject {
         presets.remove(at: i)
     }
 
+    private var saveWork: DispatchWorkItem?
+
+    /// Coalesces saves: a slider drag changes the presets many times a second.
     private func save() {
+        guard persist else { return }
+        saveWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.saveNow() }
+        saveWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
+    }
+
+    /// Writes immediately (also used when the app goes to the background).
+    func saveNow() {
+        saveWork?.cancel(); saveWork = nil
         guard persist, let data = try? JSONEncoder().encode(Saved(presets: presets, selected: selected, autoMode: autoMode))
         else { return }
         UserDefaults.standard.set(data, forKey: key)

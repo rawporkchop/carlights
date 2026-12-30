@@ -69,3 +69,7 @@ That's the build: OEM+ lighting, a read-only tap, and a car that never knows the
 <p align="center">
   <img src="assets/footwell.jpeg" alt="LED strip installed in the footwell" width="440">
 </p>
+
+---
+
+*3D car in the app: based on "honda civic" (https://sketchfab.com/3d-models/honda-civic-81317a396a1947d48fa17d1c1cb20108) by ItsDiyor (https://sketchfab.com/ItsDiyor), licensed under CC-BY-4.0 (http://creativecommons.org/licenses/by/4.0/). Modified; see [tools/civic-model](tools/civic-model).*

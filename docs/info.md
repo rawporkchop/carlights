@@ -155,7 +155,7 @@ itself against the car's CAN data, so it works with no phone nearby.
 For "any door", open and unlocked mean at least one door. Closed and locked
 mean all four (and all four known). Car data that isn't known yet never matches.
 
-**Bluetooth:** the board advertises as `CarLights` with the service
+**Bluetooth:** the board advertises as `oliverkl` with the service
 `a919c11d-90bb-4000-b145-6d0291ecd904`.
 
 | Characteristic | UUID | Format |

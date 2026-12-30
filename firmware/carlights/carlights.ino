@@ -43,7 +43,8 @@
 #include "scenes.h"
 
 #define FW_NAME    "CarLights"
-#define FW_VERSION "0.4.2"
+#define BLE_NAME   "oliverkl"  // what phones show; the app finds the board by service UUID
+#define FW_VERSION "0.4.3"
 
 // ---------------------------------------------------------------- hardware --
 static const uint8_t CH_PINS[4] = {10, 7, 20, 6};  // R, G, B, W
@@ -370,7 +371,7 @@ static void serviceBle() {
 
 static void setupBle() {
   bleQueue = xQueueCreate(40, sizeof(BleMsg));
-  BLEDevice::init(FW_NAME);
+  BLEDevice::init(BLE_NAME);
   server = BLEDevice::createServer();
   server->setCallbacks(new ServerCallbacks());
 

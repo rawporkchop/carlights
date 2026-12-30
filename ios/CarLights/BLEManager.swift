@@ -120,6 +120,10 @@ final class BLEManager: NSObject, ObservableObject {
     /// board was forgotten in Settings › Bluetooth).
     func retryPairing() {
         pairingProblem = nil
+        // Start from scratch: a leftover peripheral would also make a scan
+        // ignore the board (didDiscover only connects when there is none).
+        if let p = peripheral { central?.cancelPeripheralConnection(p) }
+        peripheral = nil
         startConnecting()
     }
 
@@ -129,9 +133,12 @@ final class BLEManager: NSObject, ObservableObject {
         guard synced, let sc = scenesChar else { return }
         queue.append((sc, Data([0x31])))
         if !writing && !pingInFlight { writeNext() }
-        pairingProblem = .forgotten  // the board drops the link; don't reconnect
-        UserDefaults.standard.removeObject(forKey: savedKey)
+        // Lock editing now; the banner shows once the board drops the link,
+        // so the screen never says "connected" and "not paired" at once.
+        synced = false
+        forgetting = true
     }
+    private var forgetting = false
 
     /// Stop connecting and say why.
     private func stopForPairing(_ problem: PairingProblem, _ p: CBPeripheral) {
@@ -307,6 +314,10 @@ extension BLEManager: CBCentralManagerDelegate {
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
         guard p == peripheral else { return }
         resetLink()
+        if forgetting {
+            forgetting = false
+            pairingProblem = .forgotten  // our key is gone on the board: don't reconnect with it
+        }
         if let problem = Self.pairingProblem(from: error), pairingProblem == nil { pairingProblem = problem }
         if pairingProblem == nil { connect(p) }  // no reconnect loop against a refusing board
     }

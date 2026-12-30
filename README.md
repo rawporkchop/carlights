@@ -11,7 +11,7 @@ I wanted OEM+ footwell lights in my 11th-gen Honda Civic Si. If anyone has been 
 </p>
 
 <p align="center">
-    <img src="assets/footlights.jpeg" alt="Footwell" width="688">
+    <img src="assets/footlights.jpeg" alt="Footwell" width="700">
 </p>
 
 

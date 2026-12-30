@@ -56,7 +56,7 @@
 static_assert(BLE_PIN >= 0 && BLE_PIN <= 999999, "BLE_PIN must be 6 digits");
 // Wrong PINs allowed per wake before the board stops accepting new phones.
 static const uint8_t PAIR_FAIL_LIMIT = 5;
-#define FW_VERSION "0.6.1"
+#define FW_VERSION "0.6.2"
 
 // ---------------------------------------------------------------- hardware --
 static const uint8_t CH_PINS[4] = {10, 7, 20, 6};  // R, G, B, W

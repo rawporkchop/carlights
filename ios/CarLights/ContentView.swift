@@ -126,13 +126,14 @@ private struct BoardMenu: View {
         let current = ble.status?.sleepSeconds
         Menu {
             if let current {
-                Picker(selection: Binding(get: { current }, set: { ble.setSleep(seconds: $0) })) {
-                    ForEach(Self.choices, id: \.self) { Text(Self.label($0)).tag($0) }
-                } label: {
-                    Label("Sleep after", systemImage: "moon.zzz")
-                    Text("Once the car goes quiet")
+                // inline, so the times sit in this menu instead of a second, stacked one
+                Section("Sleep after the car goes quiet") {
+                    Picker("Sleep after", selection: Binding(get: { current }, set: { ble.setSleep(seconds: $0) })) {
+                        ForEach(Self.choices, id: \.self) { Text(Self.label($0)).tag($0) }
+                    }
+                    .pickerStyle(.inline)
+                    .labelsHidden()
                 }
-                .pickerStyle(.menu)
             } else {
                 Text(ble.synced ? "Update the board firmware to change sleep" : "Board asleep")
             }

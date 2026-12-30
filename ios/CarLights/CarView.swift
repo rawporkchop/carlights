@@ -12,9 +12,6 @@ struct CarView: View {
     static let height: CGFloat = 300
     let status: CarStatus?
     let glow: Color?
-    /// The full screen in global coordinates, so the fade strip can draw the
-    /// app background exactly where it already is.
-    var screen: CGRect = .zero
     @State private var scene = CarScene()
 
     var body: some View {
@@ -28,6 +25,10 @@ struct CarView: View {
                 if let roots = await scene.load() { content.add(roots.reflection) }
             }
             .opacity(scene.ready ? 0.3 : 0)
+            // fades out towards the bottom, so it never ends in an edge
+            .mask(LinearGradient(stops: [.init(color: .black, location: 0.45),
+                                         .init(color: .clear, location: 0.92)],
+                                 startPoint: .top, endPoint: .bottom))
             .allowsHitTesting(false)
             RealityView { content in
                 content.camera = .virtual
@@ -37,8 +38,6 @@ struct CarView: View {
             }
             .opacity(scene.ready ? 1 : 0)
             .allowsHitTesting(false)
-
-            fadeStrip
 
 
             VStack {
@@ -70,22 +69,6 @@ struct CarView: View {
                 .rotationEffect(.degrees(-9))
                 .offset(x: 6, y: 52)
         }
-        .allowsHitTesting(false)
-    }
-
-    /// The lower edge of the car area, where the reflection runs out: a copy of
-    /// the app background at the very same screen position, faded in. Plain
-    /// gradients, so nothing is composited on top of the 3D view's pixels.
-    private var fadeStrip: some View {
-        GeometryReader { g in
-            let f = g.frame(in: .global)
-            AppBackground(color: glow)
-                .frame(width: screen.width, height: screen.height)
-                .offset(x: screen.minX - f.minX, y: screen.minY - f.minY)
-        }
-        .mask(LinearGradient(stops: [.init(color: .clear, location: 0.62),
-                                     .init(color: .black, location: 0.97)],
-                             startPoint: .top, endPoint: .bottom))
         .allowsHitTesting(false)
     }
 

@@ -5,7 +5,6 @@ struct ContentView: View {
     @EnvironmentObject private var ble: BLEManager
     @State private var expanded: UUID?
     @State private var scroll = ScrollDepth()
-    @State private var screen: CGRect = .zero
 
     private var carStatus: CarStatus? { ble.status }
 
@@ -17,10 +16,6 @@ struct ContentView: View {
     var body: some View {
         ZStack {
             AppBackground(color: ledColor)
-                .background {
-                    Color.clear.ignoresSafeArea()
-                        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { screen = $0 }
-                }
             // The car never moves (no re-layout of the 3D view while scrolling):
             // it sits behind the scroll view, and scrolling only dims it.
             VStack(spacing: 0) {
@@ -32,8 +27,7 @@ struct ContentView: View {
                 if ProcessInfo.processInfo.arguments.contains("-no3d") {
                     Color.clear.frame(height: CarView.height)
                 } else {
-                    CarView(status: carStatus, glow: ledColor,
-                            screen: screen)
+                    CarView(status: carStatus, glow: ledColor)
                         .frame(height: CarView.height)
                         .padding(.horizontal, 12)
                 }
@@ -90,7 +84,7 @@ private struct ScrollDim: View {
 
 // MARK: - Background follows the LEDs, dimmed so content stays readable
 
-struct AppBackground: View {
+private struct AppBackground: View {
     let color: Color?
 
     var body: some View {

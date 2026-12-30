@@ -11,7 +11,7 @@
 // Car CAN (B-CAN, 125 kbit/s) is received, never transmitted:
 //   transceiver RXD -> GPIO4 (CAN receive and deep-sleep wake)
 //   transceiver TXD -> tied to 3.3 V, not connected to the ESP32
-// The board deep-sleeps once the bus has been idle for 10 s, and the first
+// The board deep-sleeps once the bus has been idle for 60 s, and the first
 // frame after the car wakes its bus (unlock, door, ACC) pulls GPIO4 low and
 // wakes it again. It never sleeps while a computer is on its USB port.
 //
@@ -42,7 +42,7 @@
 #include "scenes.h"
 
 #define FW_NAME    "CarLights"
-#define FW_VERSION "0.4.1"
+#define FW_VERSION "0.4.2"
 
 // ---------------------------------------------------------------- hardware --
 static const uint8_t CH_PINS[4] = {10, 7, 20, 6};  // R, G, B, W
@@ -59,7 +59,7 @@ static const gpio_num_t PIN_CAN_RX = GPIO_NUM_4;
 // The driver insists on a TX pin. GPIO21 is left unconnected: in listen-only
 // mode the controller only ever outputs recessive (high) on it.
 static const gpio_num_t PIN_CAN_TX_UNUSED = GPIO_NUM_21;
-static const uint32_t SLEEP_AFTER_IDLE_MS = 10000;
+static const uint32_t SLEEP_AFTER_IDLE_MS = 60000;
 // CAN bit stuffing limits a dominant (low) run to ~17 bits (136 us at 125k),
 // so RXD low for longer than this is a wiring fault, not traffic.
 static const uint32_t CAN_STUCK_LOW_US = 2000;

@@ -8,21 +8,10 @@ import SwiftUI
 /// Model: "honda civic" by ItsDiyor, CC BY 4.0
 /// (https://sketchfab.com/3d-models/honda-civic-81317a396a1947d48fa17d1c1cb20108),
 /// modified: Si spoiler colour, badges, no plates. See tools/civic-model/.
-/// A tap on the car, in the car view's unit square (0...1, top left origin).
-struct CarTap: Equatable {
-    var point: CGPoint
-    var aspect: CGFloat
-    var id = UUID()
-}
-
 struct CarView: View {
     static let height: CGFloat = 300
     let status: CarStatus?
     let glow: Color?
-    /// Set in demo mode: taps on a door report its index (CarStatus.doorOpen order).
-    var onDoorTap: ((Int) -> Void)? = nil
-    /// Taps forwarded from the scroll view in front of the car.
-    var tap: CarTap? = nil
     /// The full screen in global coordinates, so the fade strip can draw the
     /// app background exactly where it already is.
     var screen: CGRect = .zero
@@ -58,10 +47,6 @@ struct CarView: View {
             }
         }
         .animation(.easeOut(duration: 0.6), value: scene.ready)
-        .onChange(of: tap) { _, t in
-            guard let t, let onDoorTap, let i = scene.door(at: t.point, aspect: Float(t.aspect)) else { return }
-            onDoorTap(i)
-        }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(accessibilityText)
     }
@@ -166,7 +151,6 @@ final class CarScene {
     @ObservationIgnored private var lastGlow: Color??
     @ObservationIgnored private var lightReceivers: [Entity] = []
     @ObservationIgnored private var tintLights: [Entity] = []
-    @ObservationIgnored private var camera: Entity?
     private static let fov: Float = 24
 
     private static let doorNames = ["door_lf", "door_rf", "door_lr", "door_rr"]
@@ -242,12 +226,6 @@ final class CarScene {
             openPose[i] = Transform(matrix: toParent * open.matrix)
         }
 
-        // Tap targets: a box around each real door, moving with it.
-        for door in doors.compactMap(\.first) {
-            let b = door.visualBounds(relativeTo: door)
-            door.components.set(CollisionComponent(shapes: [.generateBox(size: b.extents).offsetBy(translation: b.center)]))
-            door.components.set(InputTargetComponent())
-        }
 
         // Footwell lights, one per marker (real car only).
         for name in ["footwell_lf", "footwell_rf", "footwell_lr", "footwell_rr"] {
@@ -269,7 +247,6 @@ final class CarScene {
         let eye = center + left * 6.6 + front * 5.6 + up * 4.4
         cam.look(at: center - up * 0.55, from: eye, relativeTo: root)
         root.addChild(cam)
-        camera = cam
         reflectionRoot.addChild(cam.clone(recursive: false))     // same view of the reflection
 
         // Key light from high above, slightly in front, for highlights on the paint.
@@ -344,32 +321,6 @@ final class CarScene {
             }
         }
         return ctx.makeImage()
-    }
-
-    /// The door under a point of the view (unit square, top left origin):
-    /// a ray from the camera through that point, against the doors' tap boxes.
-    func door(at p: CGPoint, aspect: Float) -> Int? {
-        guard let cam = camera, let scene = root.scene else { return nil }
-        let m = cam.transformMatrix(relativeTo: nil)
-        func axis(_ c: SIMD4<Float>) -> SIMD3<Float> { normalize(SIMD3(c.x, c.y, c.z)) }
-        let right = axis(m.columns.0), up = axis(m.columns.1), forward = -axis(m.columns.2)
-        let t = tan(Self.fov / 2 * .pi / 180)
-        let dir = normalize(forward + right * (Float(p.x) * 2 - 1) * t * aspect + up * (1 - Float(p.y) * 2) * t)
-        let origin = SIMD3(m.columns.3.x, m.columns.3.y, m.columns.3.z)
-        for hit in scene.raycast(origin: origin, direction: dir, length: 50, query: .all) {
-            if let i = doorIndex(of: hit.entity) { return i }
-        }
-        return nil
-    }
-
-    /// Which door (CarStatus.doorOpen index) an entity belongs to, if any.
-    func doorIndex(of entity: Entity) -> Int? {
-        var e: Entity? = entity
-        while let cur = e {
-            if let i = doors.firstIndex(where: { $0.first === cur }) { return i }
-            e = cur.parent
-        }
-        return nil
     }
 
     func apply(status: CarStatus?, glow: Color?) {

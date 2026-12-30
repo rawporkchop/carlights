@@ -15,7 +15,8 @@ pin=$(expr "$pin" + 0)  # no leading zeros: C would read them as octal
 cli=${ARDUINO_CLI:-arduino-cli}
 command -v "$cli" >/dev/null 2>&1 || cli="/Applications/Arduino IDE.app/Contents/Resources/app/lib/backend/resources/arduino-cli"
 fqbn=esp32:esp32:esp32c3:CDCOnBoot=cdc
-"$cli" compile --fqbn "$fqbn" --build-property "compiler.cpp.extra_flags=-DBLE_PIN=$pin" "$here/carlights"
+# --clean: a changed PIN only changes a -D flag, which the build cache can miss
+"$cli" compile --clean --fqbn "$fqbn" --build-property "compiler.cpp.extra_flags=-DBLE_PIN=$pin" "$here/carlights"
 if [ $# -ge 1 ]; then
   "$cli" upload -p "$1" --fqbn "$fqbn" "$here/carlights"
 fi

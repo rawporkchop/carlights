@@ -8,3 +8,5 @@ DerivedData/
 
 # Bluetooth PIN for the firmware build
 .env
+# Firmware image for Bluetooth updates, written by firmware/build.sh (contains the PIN)
+ios/CarLights/Firmware/

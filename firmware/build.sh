@@ -16,7 +16,18 @@ cli=${ARDUINO_CLI:-arduino-cli}
 command -v "$cli" >/dev/null 2>&1 || cli="/Applications/Arduino IDE.app/Contents/Resources/app/lib/backend/resources/arduino-cli"
 fqbn=esp32:esp32:esp32c3:CDCOnBoot=cdc
 # --clean: a changed PIN only changes a -D flag, which the build cache can miss
-"$cli" compile --clean --fqbn "$fqbn" --build-property "compiler.cpp.extra_flags=-DBLE_PIN=$pin" "$here/carlights"
+out="$here/build"
+"$cli" compile --clean --fqbn "$fqbn" --build-property "compiler.cpp.extra_flags=-DBLE_PIN=$pin" \
+  --output-dir "$out" "$here/carlights"
+
+# Hand the app image to the iOS app for Bluetooth updates. It contains the
+# PIN, so the copy is gitignored like .env.
+fw="$here/../ios/CarLights/Firmware"
+mkdir -p "$fw"
+cp "$out/carlights.ino.bin" "$fw/carlights.bin"
+ver=$(sed -n 's/^#define FW_VERSION "\(.*\)"/\1/p' "$here/carlights/carlights.ino")
+printf '{"version":"%s"}\n' "$ver" > "$fw/firmware.json"
+echo "firmware $ver copied to ios/CarLights/Firmware (run xcodegen generate the first time)"
 if [ $# -ge 1 ]; then
   "$cli" upload -p "$1" --fqbn "$fqbn" "$here/carlights"
 fi

@@ -38,13 +38,25 @@ struct ContentView: View {
                 Header()
                     .padding(.horizontal, 20)
                     .padding(.top, 8)
-                if let problem = ble.pairingProblem {
-                    PairingBanner(problem: problem)
-                        .padding(.horizontal, 16)
-                        .padding(.top, 12)
-                        .transition(.opacity.combined(with: .move(edge: .top)))
-                }
                 ActionStack(expanded: $expanded, glow: ledColor, scroll: scroll)
+                    // banners float over the car, so the list never jumps
+                    .overlay(alignment: .top) {
+                        Group {
+                            if let state = ble.update {
+                                UpdateBanner(state: state)
+                                    .padding(.horizontal, 16)
+                                    .padding(.top, 12)
+                                    .transition(.opacity.combined(with: .move(edge: .top)))
+                            } else if let problem = ble.pairingProblem {
+                                PairingBanner(problem: problem)
+                                    .padding(.horizontal, 16)
+                                    .padding(.top, 12)
+                                    .transition(.opacity.combined(with: .move(edge: .top)))
+                            }
+                        }
+                        .animation(.snappy, value: ble.update)
+                        .animation(.snappy, value: ble.pairingProblem)
+                    }
             }
         }
         .safeAreaInset(edge: .bottom) {
@@ -152,11 +164,69 @@ private struct PairingBanner: View {
     }
 }
 
-/// Board settings: how long it stays awake once the car goes quiet, and
-/// forgetting paired phones.
+/// Progress and outcome of a Bluetooth firmware update.
+private struct UpdateBanner: View {
+    @EnvironmentObject private var ble: BLEManager
+    let state: BLEManager.UpdateState
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                Image(systemName: icon)
+                    .font(.system(size: 20, weight: .semibold))
+                    .symbolEffect(.pulse, isActive: busy)
+                Text(title)
+                    .font(.subheadline.weight(.medium))
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                if !busy {
+                    Button("OK") { ble.dismissUpdate() }
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .glassEffect(.regular.interactive(), in: .capsule)
+                        .buttonStyle(.plain)
+                }
+            }
+            if case .sending(let f) = state {
+                ProgressView(value: f).tint(.white)
+            }
+        }
+        .foregroundStyle(.white)
+        .padding(16)
+        .cardBlur(in: RoundedRectangle(cornerRadius: 20))
+        .animation(.snappy, value: state)
+    }
+
+    private var busy: Bool {
+        switch state { case .done, .failed: return false; default: return true }
+    }
+    private var icon: String {
+        switch state {
+        case .done: return "checkmark.circle.fill"
+        case .failed: return "exclamationmark.triangle.fill"
+        case .restarting: return "arrow.clockwise"
+        default: return "arrow.down.circle"
+        }
+    }
+    private var title: String {
+        switch state {
+        case .starting: return "Starting the update…"
+        case .sending(let f): return "Updating the board… \(Int(f * 100))%. Keep the app open."
+        case .finishing: return "Checking the new firmware…"
+        case .restarting: return "Restarting the board…"
+        case .done(let v): return "Board updated to \(v)."
+        case .failed(let why): return "Update failed. \(why)"
+        }
+    }
+}
+
+/// Board settings: how long it stays awake once the car goes quiet,
+/// firmware updates, and forgetting paired phones.
 private struct BoardMenu: View {
     @EnvironmentObject private var ble: BLEManager
     @State private var confirmForget = false
+    @State private var confirmUpdate = false
     static let choices = [10, 30, 60, 120, 300]
 
     var body: some View {
@@ -174,6 +244,16 @@ private struct BoardMenu: View {
             } else {
                 Text(ble.synced ? "Update the board firmware to change sleep" : "Board asleep")
             }
+            if let fw = BLEManager.bundledFirmware, let board = ble.boardVersion {
+                Section("Firmware \(board)") {
+                    if board != fw.version {
+                        Button("Update board to \(fw.version)", systemImage: "arrow.down.circle") { confirmUpdate = true }
+                            .disabled(!ble.canUpdateFirmware)
+                    } else {
+                        Text("Up to date")
+                    }
+                }
+            }
             Divider()
             Button("Forget all phones", systemImage: "iphone.slash", role: .destructive) { confirmForget = true }
                 .disabled(!ble.synced)
@@ -189,6 +269,12 @@ private struct BoardMenu: View {
         .buttonStyle(.plain)
         .glassEffect(.regular.tint(.white.opacity(0.18)).interactive(), in: .circle)
         .accessibilityLabel("Board settings")
+        .confirmationDialog("Update the board?", isPresented: $confirmUpdate, titleVisibility: .visible) {
+            Button("Update to \(BLEManager.bundledFirmware?.version ?? "")") { ble.updateFirmware() }
+        } message: {
+            Text("Keep the app open and the phone near the board; it takes about a minute. "
+                 + "If anything goes wrong, the board keeps its current firmware.")
+        }
         .confirmationDialog("Forget all phones?", isPresented: $confirmForget, titleVisibility: .visible) {
             Button("Forget all phones", role: .destructive) { ble.forgetAllPhones() }
         } message: {

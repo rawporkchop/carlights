@@ -32,6 +32,8 @@
 #include <BLEServer.h>
 #include <BLEUtils.h>
 #include <Preferences.h>
+#include <Update.h>
+#include <esp_ota_ops.h>
 #include <driver/gpio.h>
 #include <driver/twai.h>
 #include <esp_sleep.h>
@@ -54,7 +56,7 @@
 static_assert(BLE_PIN >= 0 && BLE_PIN <= 999999, "BLE_PIN must be 6 digits");
 // Wrong PINs allowed per wake before the board stops accepting new phones.
 static const uint8_t PAIR_FAIL_LIMIT = 5;
-#define FW_VERSION "0.5.1"
+#define FW_VERSION "0.6.0"
 
 // ---------------------------------------------------------------- hardware --
 static const uint8_t CH_PINS[4] = {10, 7, 20, 6};  // R, G, B, W
@@ -87,6 +89,7 @@ static const uint64_t STUCK_RETRY_SLEEP_US = 60ULL * 1000000ULL;
 // -------------------------------------------------------------------- BLE --
 #define SERVICE_UUID  "a919c11d-90bb-4000-b145-6d0291ecd904"
 #define CONTROL_UUID  "77628690-0961-4c2b-8ab8-d1d1d256ae35"
+#define OTA_UUID      "5e1b7c3a-2f4d-4e8b-9a61-0c7d3f2b8e14"
 #define SCENES_UUID   "b5a65667-b8ed-487c-acd6-4317007ff3f6"
 #define STATUS_UUID   "8a2892eb-2905-4630-b61d-60323a45e787"
 #define INFO_UUID     "db9d36d9-f57d-43c0-b5bd-8bffecb8ecc5"
@@ -121,6 +124,7 @@ static volatile bool bleConnected = false;
 static volatile bool bleAuthed = false;     // link encrypted with a PIN-paired key
 static volatile uint8_t pairFails = 0;      // wrong PINs since boot
 static volatile bool kickPeer = false;      // drop the link (locked out, or bonds cleared)
+static volatile bool markValid = false;     // a paired phone connected: keep this firmware
 static volatile bool needAdvertise = false;
 static volatile bool bleActivity = false;
 
@@ -295,6 +299,105 @@ static void serviceStatus() {
 }
 
 // ------------------------------------------------------------ BLE handlers --
+// --------------------------------------------------- Bluetooth firmware update --
+// Phone to board on the ota characteristic (paired links only):
+//   01 size32 md5[16]   begin       02 off32 data...   a chunk, in order
+//   03                  finish      04                 abort
+// Board to phone (notify): 81 rc (begin), 82 written32 (every 16 KB),
+//   83 rc (finished; restarting if 0), 8F rc written32 (failed, aborted).
+// rc: 0 ok, 1 out of order, 2 too big, 3 flash write failed, 4 checksum or
+//   image check failed, 5 couldn't start.
+// The image goes to the spare app slot. Only a complete image whose MD5 and
+// format check out is made the boot slot; anything else leaves the running
+// firmware alone. The new firmware runs on trial until a paired phone
+// connects; if it restarts before that, the bootloader rolls back.
+struct OtaReply { uint8_t len; uint8_t b[6]; };
+static QueueHandle_t otaReplies;
+static volatile bool otaActive = false;
+static volatile bool otaRestart = false;
+static uint32_t otaSize = 0, otaWritten = 0;
+
+static void otaReply(std::initializer_list<uint8_t> bytes) {
+  OtaReply r = {};
+  for (uint8_t b : bytes) if (r.len < sizeof(r.b)) r.b[r.len++] = b;
+  xQueueSend(otaReplies, &r, 0);
+}
+static void otaReply32(uint8_t op, uint32_t v, int rc = -1) {
+  if (rc < 0) otaReply({op, (uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24)});
+  else otaReply({op, (uint8_t)rc, (uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24)});
+}
+static void otaFail(uint8_t rc) {
+  if (otaActive) Update.abort();
+  otaActive = false;
+  otaReply32(0x8F, otaWritten, rc);
+}
+
+// Runs in the Bluetooth host task, so a slow flash write holds the link back
+// (link-layer flow control) instead of dropping data.
+class OtaCallbacks : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic *c) override {
+    String v = c->getValue();
+    const uint8_t *d = (const uint8_t *)v.c_str();
+    size_t n = v.length();
+    if (!bleAuthed || n == 0) return;
+    bleActivity = true;
+    switch (d[0]) {
+      case 0x01: {
+        if (n != 21) return otaReply({0x81, 1});
+        if (otaActive) Update.abort();
+        otaActive = false;
+        otaSize = d[1] | d[2] << 8 | d[3] << 16 | (uint32_t)d[4] << 24;
+        otaWritten = 0;
+        char md5[33];
+        for (int i = 0; i < 16; i++) snprintf(md5 + 2 * i, 3, "%02x", d[5 + i]);
+        const esp_partition_t *spare = esp_ota_get_next_update_partition(nullptr);
+        if (!spare || otaSize == 0 || otaSize > spare->size) return otaReply({0x81, 2});
+        if (!Update.begin(otaSize, U_FLASH) || !Update.setMD5(md5)) {
+          Update.abort();
+          return otaReply({0x81, 5});
+        }
+        otaActive = true;
+        Serial.printf("ota: receiving %lu bytes\n", (unsigned long)otaSize);
+        return otaReply({0x81, 0});
+      }
+      case 0x02: {
+        if (!otaActive || n < 6) return otaFail(1);
+        uint32_t off = d[1] | d[2] << 8 | d[3] << 16 | (uint32_t)d[4] << 24;
+        size_t len = n - 5;
+        if (off != otaWritten || otaWritten + len > otaSize) return otaFail(1);
+        if (Update.write((uint8_t *)d + 5, len) != len) return otaFail(3);
+        uint32_t before = otaWritten;
+        otaWritten += len;
+        if (otaWritten / 16384 != before / 16384) otaReply32(0x82, otaWritten);
+        return;
+      }
+      case 0x03: {
+        if (!otaActive || otaWritten != otaSize) return otaFail(1);
+        otaActive = false;
+        if (!Update.end()) {  // checks the MD5 and the image, then sets the boot slot
+          Serial.printf("ota: rejected (%s)\n", Update.errorString());
+          return otaReply({0x83, 4});
+        }
+        Serial.println("ota: image verified, restarting into it");
+        otaReply({0x83, 0});
+        otaRestart = true;
+        return;
+      }
+      case 0x04:
+        if (otaActive) Update.abort();
+        otaActive = false;
+        Serial.println("ota: aborted by the phone");
+        return;
+    }
+  }
+  void onWrite(BLECharacteristic *, ble_gap_conn_desc *) override {}  // see QueueCallbacks
+};
+static BLECharacteristic *otaChar;
+
+// Keep rollback armed after an update: confirm only once a paired phone
+// connects (see markValid), not at boot as the core would.
+extern "C" bool verifyRollbackLater() { return true; }
+
 class ServerCallbacks : public BLEServerCallbacks {
   void onConnect(BLEServer *, ble_gap_conn_desc *d) override {
     bleConnected = true;
@@ -304,6 +407,10 @@ class ServerCallbacks : public BLEServerCallbacks {
     // No bleActivity here: only a paired phone keeps the board awake.
   }
   void onDisconnect(BLEServer *) override {
+    if (otaActive) {  // same task as OtaCallbacks, so no race
+      Update.abort();
+      otaActive = false;
+    }
     bleConnected = false;
     bleAuthed = false;
     needAdvertise = true;
@@ -314,6 +421,7 @@ class ServerCallbacks : public BLEServerCallbacks {
       bleAuthed = true;
       bleActivity = true;  // a fresh connection gets the full idle window
       pairFails = 0;
+      markValid = true;
     } else {
       pairFails = pairFails + 1;
       kickPeer = true;
@@ -437,6 +545,11 @@ static void setupBle() {
   uint8_t st[STATUS_LEN];
   buildStatus(st);
   statusChar->setValue(st, STATUS_LEN);
+
+  otaReplies = xQueueCreate(8, sizeof(OtaReply));
+  otaChar = svc->createCharacteristic(OTA_UUID, BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR |
+                                                    BLECharacteristic::PROPERTY_NOTIFY | PAIRED);
+  otaChar->setCallbacks(new OtaCallbacks());
 
   BLECharacteristic *info = svc->createCharacteristic(INFO_UUID, BLECharacteristic::PROPERTY_READ | PAIRED);
   char infoStr[112];
@@ -599,6 +712,10 @@ static void serviceSleep() {
     bleActivity = false;
     lastActivityMs = millis();
   }
+  if (otaActive) {  // never sleep in the middle of an update
+    lastActivityMs = millis();
+    return;
+  }
   // A computer on USB keeps it awake, so flashing and the console keep working.
   if (!autoSleep || HWCDC::isPlugged()) {
     lastActivityMs = millis();
@@ -746,6 +863,12 @@ void setup() {
   Serial.printf("wake: %s\n", cause == ESP_SLEEP_WAKEUP_GPIO    ? "CAN bus activity on GPIO4"
                                : cause == ESP_SLEEP_WAKEUP_TIMER ? "60 s retry timer (GPIO4 was stuck low)"
                                                                  : "power-on or reset");
+  {
+    esp_ota_img_states_t st;
+    if (esp_ota_get_state_partition(esp_ota_get_running_partition(), &st) == ESP_OK && st == ESP_OTA_IMG_PENDING_VERIFY)
+      Serial.println("ota: new firmware on trial; it is kept once a paired phone connects, "
+                     "and rolled back if the board restarts first");
+  }
   canRunning = canBegin();
   lastActivityMs = millis();
 
@@ -764,6 +887,23 @@ void loop() {
   serviceStatus();
   serviceStatusLed();
   serviceSleep();
+  OtaReply r;
+  while (otaReplies && xQueueReceive(otaReplies, &r, 0) == pdTRUE) {
+    otaChar->setValue(r.b, r.len);
+    if (bleAuthed) otaChar->notify();
+  }
+  if (otaRestart) {
+    delay(300);  // let the reply reach the phone
+    ESP.restart();
+  }
+  if (markValid) {
+    markValid = false;
+    esp_ota_img_states_t st;
+    if (esp_ota_get_state_partition(esp_ota_get_running_partition(), &st) == ESP_OK && st == ESP_OTA_IMG_PENDING_VERIFY) {
+      esp_ota_mark_app_valid_cancel_rollback();
+      Serial.println("ota: paired phone connected, new firmware kept");
+    }
+  }
   if (kickPeer) {
     kickPeer = false;
     delay(100);  // let a pending write response go out first

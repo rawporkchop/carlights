@@ -223,6 +223,41 @@ seconds of quiet before the board sleeps, little-endian. The board clamps it to
 **Upgrading from 0.3.x:** firmware 0.4.0 turns the single routine stack saved
 by 0.3.x into scene 1.
 
+**Bluetooth firmware update (0.6.0):** `firmware/build.sh` also copies the
+app image and its version into `ios/CarLights/Firmware/` (gitignored: it
+contains the PIN). Build the iOS app afterwards, and when the board runs an
+older version, ⋯ › Update board sends it over Bluetooth in about a minute.
+The first firmware with this feature has to go over USB.
+
+The ota characteristic (`5e1b7c3a-2f4d-4e8b-9a61-0c7d3f2b8e14`, paired links
+only) carries:
+
+| Phone to board | Meaning |
+|---|---|
+| `01 size32 md5[16]` | begin |
+| `02 off32 data…` | a chunk, in order (write without response) |
+| `03` | finish |
+| `04` | abort |
+
+| Board to phone (notify) | Meaning |
+|---|---|
+| `81 rc` | begun |
+| `82 written32` | progress, every 16 KB |
+| `83 rc` | finished; restarting into it if rc is 0 |
+| `8F rc written32` | failed and aborted |
+
+rc: 0 ok, 1 out of order, 2 too big, 3 flash write failed, 4 checksum or image
+check failed, 5 couldn't start.
+
+Safety:
+- The image goes to the spare app slot. The board only boots it if the whole
+  image arrived and its MD5 and format check out. A dropped link or a bad image
+  leaves the running firmware in place.
+- The new firmware runs on trial until a paired phone connects. If the board
+  restarts before that, the bootloader goes back to the previous firmware.
+- Only a PIN-paired phone can send an update, and the board stays awake
+  while one is running.
+
 **Pairing (0.5.0):**
 - Every characteristic needs an encrypted link whose key came from PIN
   pairing, so nobody nearby can read the car's lock state or change the

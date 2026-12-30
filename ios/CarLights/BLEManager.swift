@@ -1,4 +1,5 @@
 import CoreBluetooth
+import CryptoKit
 import Foundation
 import UIKit
 
@@ -11,6 +12,7 @@ final class BLEManager: NSObject, ObservableObject {
     static let scenesUUID = CBUUID(string: "B5A65667-B8ED-487C-ACD6-4317007FF3F6")
     static let statusUUID = CBUUID(string: "8A2892EB-2905-4630-B61D-60323A45E787")
     static let infoUUID = CBUUID(string: "DB9D36D9-F57D-43C0-B5BD-8BFFECB8ECC5")
+    static let otaUUID = CBUUID(string: "5E1B7C3A-2F4D-4E8B-9A61-0C7D3F2B8E14")
 
     enum Link: Equatable { case off, searching, connecting, connected }
 
@@ -28,6 +30,45 @@ final class BLEManager: NSObject, ObservableObject {
     }
     @Published private(set) var pairingProblem: PairingProblem?
 
+    // MARK: Bluetooth firmware update
+
+    enum UpdateState: Equatable {
+        case starting
+        case sending(Double)  // fraction the board has confirmed writing
+        case finishing        // board checking the image
+        case restarting       // board restarting into it
+        case done(String)     // board reconnected with this version
+        case failed(String)
+    }
+    @Published private(set) var update: UpdateState?
+
+    /// The firmware image built into the app by firmware/build.sh, if any.
+    struct BundledFirmware { let version: String; let image: Data }
+    static let bundledFirmware: BundledFirmware? = {
+        guard let bin = Bundle.main.url(forResource: "carlights", withExtension: "bin"),
+              let json = Bundle.main.url(forResource: "firmware", withExtension: "json"),
+              let image = try? Data(contentsOf: bin), !image.isEmpty,
+              let meta = try? JSONSerialization.jsonObject(with: Data(contentsOf: json)) as? [String: String],
+              let version = meta["version"] else { return nil }
+        return BundledFirmware(version: version, image: image)
+    }()
+
+    /// The board's firmware version, from its info string ("CarLights 0.6.0; ...").
+    var boardVersion: String? {
+        guard let info = firmwareInfo else { return nil }
+        let head = info.split(separator: ";").first ?? ""
+        return head.split(separator: " ").last.map(String.init)
+    }
+    /// The board can take updates over Bluetooth (it has the ota characteristic).
+    var canUpdateFirmware: Bool { synced && otaChar != nil && Self.bundledFirmware != nil && update == nil }
+
+    private var otaImage = Data()
+    private var otaSent = 0
+    private var otaChunk = 180
+    private var updating: Bool {
+        switch update { case .starting, .sending, .finishing: return true; default: return false }
+    }
+
     /// Called with what the board holds (after a download, or when the board
     /// reports a control change). Any of the values may be nil.
     var onBoardState: ((_ presets: [Preset]?, _ selected: Int?, _ autoMode: Bool?) -> Void)?
@@ -36,6 +77,7 @@ final class BLEManager: NSObject, ObservableObject {
     private var peripheral: CBPeripheral?
     private var controlChar: CBCharacteristic?
     private var scenesChar: CBCharacteristic?
+    private var otaChar: CBCharacteristic?  // firmware 0.6.0+
     private let savedKey = "rememberedPeripheral.v2"
 
     // What the board holds, as last confirmed.
@@ -62,6 +104,11 @@ final class BLEManager: NSObject, ObservableObject {
             let args = ProcessInfo.processInfo.arguments
             if args.contains("-asleep") {
                 link = .connecting
+            } else if args.contains("-updating") {
+                link = .connected
+                synced = true
+                status = .demo
+                update = .sending(0.42)
             } else if args.contains("-pairfail") || args.contains("-unpaired") {
                 link = .connecting
                 pairingProblem = args.contains("-pairfail") ? .failed : .forgotten
@@ -91,7 +138,7 @@ final class BLEManager: NSObject, ObservableObject {
     }
 
     private func ping() {
-        guard link == .connected, !writing, !downloading, !pingInFlight, let per = peripheral, let sc = scenesChar else { return }
+        guard link == .connected, !writing, !downloading, !pingInFlight, !updating, let per = peripheral, let sc = scenesChar else { return }
         pingInFlight = true
         per.writeValue(Data([0x20]), for: sc, type: .withResponse)
     }
@@ -114,6 +161,82 @@ final class BLEManager: NSObject, ObservableObject {
         let s = UInt16(clamping: seconds)
         queue.append((sc, Data([0x30, UInt8(s & 0xFF), UInt8(s >> 8)])))
         if !writing && !pingInFlight { writeNext() }
+    }
+
+    /// Send the bundled firmware to the board. It writes it to its spare
+    /// slot and only switches to it if the whole image checks out.
+    func updateFirmware() {
+        guard canUpdateFirmware, let fw = Self.bundledFirmware, let per = peripheral, let oc = otaChar else { return }
+        otaImage = fw.image
+        otaSent = 0
+        otaChunk = min(240, per.maximumWriteValueLength(for: .withoutResponse)) - 5
+        let n = UInt32(otaImage.count)
+        let md5 = Insecure.MD5.hash(data: otaImage)
+        var begin = Data([0x01, UInt8(n & 0xFF), UInt8(n >> 8 & 0xFF), UInt8(n >> 16 & 0xFF), UInt8(n >> 24)])
+        begin.append(contentsOf: md5)
+        update = .starting
+        UIApplication.shared.isIdleTimerDisabled = true  // the screen locking would pause it
+        per.writeValue(begin, for: oc, type: .withResponse)
+    }
+
+    /// Clear a finished or failed update from the screen.
+    func dismissUpdate() {
+        if !updating { update = nil }
+    }
+
+    /// Sends chunks while the link has room. iOS calls
+    /// peripheralIsReady(toSendWriteWithoutResponse:) when there is more.
+    private func pumpFirmware() {
+        guard case .sending = update, let per = peripheral, let oc = otaChar else { return }
+        while otaSent < otaImage.count && per.canSendWriteWithoutResponse {
+            let n = min(otaChunk, otaImage.count - otaSent)
+            let off = UInt32(otaSent)
+            var chunk = Data([0x02, UInt8(off & 0xFF), UInt8(off >> 8 & 0xFF), UInt8(off >> 16 & 0xFF), UInt8(off >> 24)])
+            chunk.append(otaImage.subdata(in: otaSent..<otaSent + n))
+            per.writeValue(chunk, for: oc, type: .withoutResponse)
+            otaSent += n
+        }
+        if otaSent == otaImage.count {
+            update = .finishing
+            per.writeValue(Data([0x03]), for: oc, type: .withResponse)
+        }
+    }
+
+    private func handleOtaReply(_ v: Data) {
+        let b = [UInt8](v)
+        guard let op = b.first else { return }
+        let rc = b.count > 1 ? b[1] : 0
+        switch op {
+        case 0x81:
+            if rc == 0 { update = .sending(0); pumpFirmware() } else { failUpdate(rc) }
+        case 0x82 where b.count >= 5:
+            let written = Int(b[1]) | Int(b[2]) << 8 | Int(b[3]) << 16 | Int(b[4]) << 24
+            if case .sending = update { update = .sending(Double(written) / Double(max(otaImage.count, 1))) }
+        case 0x83:
+            if rc == 0 { update = .restarting; UIApplication.shared.isIdleTimerDisabled = false } else { failUpdate(rc) }
+        case 0x8F:
+            failUpdate(rc)
+        default:
+            break
+        }
+    }
+
+    private func failUpdate(_ rc: UInt8) {
+        let why: String
+        switch rc {
+        case 2: why = "The firmware is too big for the board."
+        case 3: why = "Writing to the board's flash failed."
+        case 4: why = "The board rejected the image (checksum or format)."
+        case 5: why = "The board couldn't start the update."
+        default: why = "The transfer got out of step."
+        }
+        endUpdate(failed: why)
+    }
+
+    private func endUpdate(failed why: String) {
+        update = .failed(why + " The board kept its current firmware.")
+        otaImage = Data()
+        UIApplication.shared.isIdleTimerDisabled = false
     }
 
     /// Try again after a pairing problem (a new PIN prompt, or after the
@@ -163,6 +286,7 @@ final class BLEManager: NSObject, ObservableObject {
     private func flushSync() {
         guard synced, let p = pending, let sc = scenesChar, let cc = controlChar, let per = peripheral else { return }
         if writing || pingInFlight { return }  // re-run when the write in flight completes
+        if updating { return }  // edits wait until the update is over
         pending = nil
         if p.doc != boardDoc {
             let chunk = min(180, per.maximumWriteValueLength(for: .withoutResponse)) - 3
@@ -268,6 +392,7 @@ final class BLEManager: NSObject, ObservableObject {
         pingInFlight = false
         controlChar = nil
         scenesChar = nil
+        otaChar = nil
         queue = []
         writing = false
         downloading = false
@@ -314,6 +439,7 @@ extension BLEManager: CBCentralManagerDelegate {
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
         guard p == peripheral else { return }
         resetLink()
+        if updating { endUpdate(failed: "The connection dropped.") }
         if forgetting {
             forgetting = false
             pairingProblem = .forgotten  // our key is gone on the board: don't reconnect with it
@@ -324,12 +450,16 @@ extension BLEManager: CBCentralManagerDelegate {
 }
 
 extension BLEManager: CBPeripheralDelegate {
+    func peripheralIsReady(toSendWriteWithoutResponse p: CBPeripheral) {
+        pumpFirmware()
+    }
+
     func peripheral(_ p: CBPeripheral, didDiscoverServices error: Error?) {
         guard let svc = p.services?.first(where: { $0.uuid == Self.serviceUUID }) else {
             central?.cancelPeripheralConnection(p)
             return
         }
-        p.discoverCharacteristics([Self.controlUUID, Self.scenesUUID, Self.statusUUID, Self.infoUUID], for: svc)
+        p.discoverCharacteristics([Self.controlUUID, Self.scenesUUID, Self.statusUUID, Self.infoUUID, Self.otaUUID], for: svc)
     }
 
     func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
@@ -347,6 +477,9 @@ extension BLEManager: CBPeripheralDelegate {
                 p.readValue(for: c)
             case Self.infoUUID:
                 p.readValue(for: c)
+            case Self.otaUUID:
+                otaChar = c
+                p.setNotifyValue(true, for: c)
             default:
                 break
             }
@@ -376,12 +509,20 @@ extension BLEManager: CBPeripheralDelegate {
             handleChunk(data)
         case Self.infoUUID:
             firmwareInfo = String(data: data, encoding: .utf8)
+            // Back after an update's restart: report the version it now runs.
+            if update == .restarting, let v = boardVersion { update = .done(v) }
+        case Self.otaUUID:
+            handleOtaReply(data)
         default:
             break
         }
     }
 
     func peripheral(_ p: CBPeripheral, didWriteValueFor c: CBCharacteristic, error: Error?) {
+        if c.uuid == Self.otaUUID {  // begin / finish; their outcome arrives as a notification
+            if error != nil, updating { endUpdate(failed: "The board refused the update.") }
+            return
+        }
         if pingInFlight {
             // Pings only go out with nothing else in flight, so this is its reply.
             pingInFlight = false

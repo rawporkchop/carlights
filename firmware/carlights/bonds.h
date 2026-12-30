@@ -11,6 +11,10 @@
 #include <host/ble_store.h>
 #include <store/config/ble_store_config.h>
 
+// NimBLE's own startup step (not in its public headers): hands every stored
+// phone's identity key (IRK) to the radio's resolving list.
+extern "C" int ble_hs_misc_restore_irks(void);
+
 namespace bonds {
 
 struct Saved {
@@ -57,8 +61,14 @@ static int onDelete(int type, const ble_store_key *k) {
   return rc;
 }
 
-// After BLEDevice::init, before advertising.
-static void begin(Preferences &p) {
+// After BLEDevice::init, before advertising. Returns the phones restored.
+//
+// BLEDevice::init waits for NimBLE to sync, and the sync is when NimBLE gives
+// the radio the identity keys of stored phones. These bonds arrive after it,
+// so the keys must be handed over here too. Without them the radio can't
+// resolve an iPhone's rotating private address, the bond is never found, and
+// the phone looks forgotten after every wake.
+static int begin(Preferences &p) {
   nvs = &p;
   Saved all[MAX_SAVED];
   size_t len = p.getBytesLength("bonds");
@@ -72,6 +82,9 @@ static void begin(Preferences &p) {
   }
   ble_hs_cfg.store_write_cb = onWrite;
   ble_hs_cfg.store_delete_cb = onDelete;
+  int rc = ble_hs_misc_restore_irks();
+  if (rc) Serial.printf("ble: restoring phone identity keys failed (rc=%d)\n", rc);
+  return count(BLE_STORE_OBJ_TYPE_PEER_SEC);
 }
 
 static int phones() { return count(BLE_STORE_OBJ_TYPE_PEER_SEC); }

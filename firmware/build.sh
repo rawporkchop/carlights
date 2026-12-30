@@ -1,0 +1,21 @@
+#!/bin/sh
+# Build the CarLights firmware with the Bluetooth PIN from firmware/.env.
+#   firmware/build.sh                     compile
+#   firmware/build.sh /dev/cu.usbmodemXXX compile and flash to that port
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+env="$here/.env"
+[ -f "$env" ] || { echo "No $env: copy .env.example to .env and set BLE_PIN" >&2; exit 1; }
+pin=$(sed -n 's/^[[:space:]]*BLE_PIN[[:space:]]*=[[:space:]]*\([0-9]*\)[[:space:]]*$/\1/p' "$env" | tail -1)
+case "$pin" in
+  [0-9][0-9][0-9][0-9][0-9][0-9]) ;;
+  *) echo "BLE_PIN in $env must be exactly 6 digits" >&2; exit 1 ;;
+esac
+pin=$(expr "$pin" + 0)  # no leading zeros: C would read them as octal
+cli=${ARDUINO_CLI:-arduino-cli}
+command -v "$cli" >/dev/null 2>&1 || cli="/Applications/Arduino IDE.app/Contents/Resources/app/lib/backend/resources/arduino-cli"
+fqbn=esp32:esp32:esp32c3:CDCOnBoot=cdc
+"$cli" compile --fqbn "$fqbn" --build-property "compiler.cpp.extra_flags=-DBLE_PIN=$pin" "$here/carlights"
+if [ $# -ge 1 ]; then
+  "$cli" upload -p "$1" --fqbn "$fqbn" "$here/carlights"
+fi

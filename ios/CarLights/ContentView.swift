@@ -38,6 +38,12 @@ struct ContentView: View {
                 Header()
                     .padding(.horizontal, 20)
                     .padding(.top, 8)
+                if let problem = ble.pairingProblem {
+                    PairingBanner(problem: problem)
+                        .padding(.horizontal, 16)
+                        .padding(.top, 12)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                }
                 ActionStack(expanded: $expanded, glow: ledColor, scroll: scroll)
             }
         }
@@ -117,9 +123,40 @@ private struct Header: View {
     }
 }
 
-/// Board settings: how long it stays awake once the car goes quiet.
+/// Shown when the app stopped connecting because pairing failed or the
+/// board forgot this phone.
+private struct PairingBanner: View {
+    @EnvironmentObject private var ble: BLEManager
+    let problem: BLEManager.PairingProblem
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            Image(systemName: problem == .failed ? "lock.trianglebadge.exclamationmark" : "link.badge.plus")
+                .font(.system(size: 20, weight: .semibold))
+            Text(problem == .failed
+                 ? "Pairing failed. Check the PIN and try again."
+                 : "Not paired. In Settings › Bluetooth, forget oliverkl, then pair again with the PIN.")
+                .font(.subheadline.weight(.medium))
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            Button(problem == .failed ? "Try again" : "Pair") { ble.retryPairing() }
+                .font(.subheadline.weight(.semibold))
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .glassEffect(.regular.interactive(), in: .capsule)
+                .buttonStyle(.plain)
+        }
+        .foregroundStyle(.white)
+        .padding(16)
+        .cardBlur(in: RoundedRectangle(cornerRadius: 20))
+    }
+}
+
+/// Board settings: how long it stays awake once the car goes quiet, and
+/// forgetting paired phones.
 private struct BoardMenu: View {
     @EnvironmentObject private var ble: BLEManager
+    @State private var confirmForget = false
     static let choices = [10, 30, 60, 120, 300]
 
     var body: some View {
@@ -138,7 +175,8 @@ private struct BoardMenu: View {
                 Text(ble.synced ? "Update the board firmware to change sleep" : "Board asleep")
             }
             Divider()
-            Button("Forget board", systemImage: "xmark.circle", role: .destructive) { ble.forgetDevice() }
+            Button("Forget all phones", systemImage: "iphone.slash", role: .destructive) { confirmForget = true }
+                .disabled(!ble.synced)
         } label: {
             Image(systemName: "ellipsis")
                 .font(.system(size: 18, weight: .semibold))
@@ -151,6 +189,11 @@ private struct BoardMenu: View {
         .buttonStyle(.plain)
         .glassEffect(.regular.tint(.white.opacity(0.18)).interactive(), in: .circle)
         .accessibilityLabel("Board settings")
+        .confirmationDialog("Forget all phones?", isPresented: $confirmForget, titleVisibility: .visible) {
+            Button("Forget all phones", role: .destructive) { ble.forgetAllPhones() }
+        } message: {
+            Text("The board removes every paired phone, this one included. Then forget oliverkl in Settings › Bluetooth and pair again with the PIN.")
+        }
     }
 
     static func label(_ s: Int) -> String { s < 60 ? "\(s) seconds" : s == 60 ? "1 minute" : "\(s / 60) minutes" }
@@ -230,8 +273,10 @@ private struct ActionStack: View {
         let loading = ble.link == .connected
         return VStack(spacing: 12) {
             HStack {
-                Label(loading ? "Loading scenes" : "Board asleep · open a door to wake it",
-                      systemImage: loading ? "arrow.down.circle" : "moon.zzz.fill")
+                Label(ble.pairingProblem != nil ? "Not connected"
+                        : loading ? "Loading scenes" : "Board asleep · open a door to wake it",
+                      systemImage: ble.pairingProblem != nil ? "lock.fill"
+                        : loading ? "arrow.down.circle" : "moon.zzz.fill")
                     .font(.footnote.weight(.semibold))
                     .foregroundStyle(.secondary)
                     .unredacted()

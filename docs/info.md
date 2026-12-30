@@ -96,12 +96,16 @@ The firmware uses the Arduino core for ESP32 3.3.0, which the Arduino IDE
 installs, and its built-in BLE library (the NimBLE stack on the C3). There are
 no extra libraries.
 
+The Bluetooth PIN lives in `firmware/.env`, which is gitignored. Copy
+`firmware/.env.example`, pick your own 6 digits, and build with
+`firmware/build.sh`, which passes the PIN to the compiler. Without it the
+build stops with an error, so a board never ships with a known PIN.
+
 ```sh
+cp firmware/.env.example firmware/.env   # then edit BLE_PIN
+firmware/build.sh                         # compile
+firmware/build.sh /dev/cu.usbmodemXXXX    # compile and flash
 CLI="/Applications/Arduino IDE.app/Contents/Resources/app/lib/backend/resources/arduino-cli"
-FQBN=esp32:esp32:esp32c3:CDCOnBoot=cdc
-cd firmware
-"$CLI" compile --fqbn $FQBN --output-dir build carlights
-"$CLI" upload  --fqbn $FQBN -p /dev/cu.usbmodemXXXX carlights
 "$CLI" monitor -p /dev/cu.usbmodemXXXX -c baudrate=115200
 ```
 
@@ -126,6 +130,7 @@ upload again.
 - `test` turns each channel on fully for 1 s, which checks the wiring.
 - `info` shows the firmware version and pin map.
 - `sleep` forces deep sleep; `autosleep on|off` turns automatic sleep on or off.
+- `unpair` forgets every paired phone; `info` shows how many are paired and the wrong PINs since boot.
 
 ## Routines, scenes and BLE protocol
 
@@ -218,8 +223,22 @@ seconds of quiet before the board sleeps, little-endian. The board clamps it to
 **Upgrading from 0.3.x:** firmware 0.4.0 turns the single routine stack saved
 by 0.3.x into scene 1.
 
-There is no pairing yet, so anyone nearby running a BLE app could change the
-lights.
+**Pairing (0.5.0):**
+- Every characteristic needs an encrypted link whose key came from PIN
+  pairing, so nobody nearby can read the car's lock state or change the
+  lights. The first time, iOS asks for the PIN from `firmware/.env`, and after
+  that it reconnects without asking.
+- Pairings are saved in flash, so they survive deep sleep. The ESP32 core keeps
+  NimBLE's pairings in RAM only, so `bonds.h` saves them itself. The board
+  keeps up to 3 phones.
+- **Wrong PINs:** after 5 in one wake, the board only lets in phones that are
+  already paired, until it next sleeps. Only a paired phone keeps it awake.
+- **Forgetting phones:** the app's ⋯ › Forget all phones writes `31` to the
+  scenes characteristic, and the serial command `unpair` does the same. The
+  board then drops every pairing. iOS keeps its own copy, so forget oliverkl
+  in Settings › Bluetooth before pairing again.
+- **Upgrading from 0.4.x:** the first connection after flashing asks for the
+  PIN.
 
 **Serial bench commands:** with no CAN bus, `sim` fakes the car state:
 - `sim driver open|closed|locked|unlocked`; the other doors are `passenger`,

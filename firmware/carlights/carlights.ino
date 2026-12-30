@@ -41,10 +41,20 @@
 #include "carstate.h"
 #include "routines.h"
 #include "scenes.h"
+#include "bonds.h"
 
 #define FW_NAME    "CarLights"
 #define BLE_NAME   "oliverkl"  // what phones show; the app finds the board by service UUID
-#define FW_VERSION "0.4.3"
+
+// The Bluetooth PIN comes from firmware/.env (BLE_PIN=123456), passed in by
+// firmware/build.sh, so it never lands in the repo.
+#ifndef BLE_PIN
+#error "No BLE_PIN: put BLE_PIN=<6 digits> in firmware/.env and build with firmware/build.sh"
+#endif
+static_assert(BLE_PIN >= 0 && BLE_PIN <= 999999, "BLE_PIN must be 6 digits");
+// Wrong PINs allowed per wake before the board stops accepting new phones.
+static const uint8_t PAIR_FAIL_LIMIT = 5;
+#define FW_VERSION "0.5.0"
 
 // ---------------------------------------------------------------- hardware --
 static const uint8_t CH_PINS[4] = {10, 7, 20, 6};  // R, G, B, W
@@ -108,6 +118,9 @@ static Preferences prefs;
 static BLEServer *server;
 static BLECharacteristic *controlChar, *scenesChar, *statusChar;
 static volatile bool bleConnected = false;
+static volatile bool bleAuthed = false;     // link encrypted with a PIN-paired key
+static volatile uint8_t pairFails = 0;      // wrong PINs since boot
+static volatile bool kickPeer = false;      // drop the link (locked out, or bonds cleared)
 static volatile bool needAdvertise = false;
 static volatile bool bleActivity = false;
 
@@ -187,7 +200,7 @@ static void activateScene() {
 static void publishControl(bool notify) {
   uint8_t v[2] = {mode, activeScene};
   controlChar->setValue(v, 2);
-  if (notify && bleConnected) controlChar->notify();
+  if (notify && bleAuthed) controlChar->notify();
 }
 
 static void loadScenes() {
@@ -278,18 +291,33 @@ static void serviceStatus() {
   memcpy(last, b, STATUS_LEN);
   lastMs = millis();
   statusChar->setValue(b, STATUS_LEN);
-  if (bleConnected) statusChar->notify();
+  if (bleAuthed) statusChar->notify();
 }
 
 // ------------------------------------------------------------ BLE handlers --
 class ServerCallbacks : public BLEServerCallbacks {
-  void onConnect(BLEServer *) override {
+  void onConnect(BLEServer *, ble_gap_conn_desc *d) override {
     bleConnected = true;
-    bleActivity = true;  // a fresh connection gets the full idle window
+    bleAuthed = false;
+    // After too many wrong PINs, only phones that already paired get in.
+    if (pairFails >= PAIR_FAIL_LIMIT && !bonds::isBonded(d->peer_id_addr)) kickPeer = true;
+    // No bleActivity here: only a paired phone keeps the board awake.
   }
   void onDisconnect(BLEServer *) override {
     bleConnected = false;
+    bleAuthed = false;
     needAdvertise = true;
+  }
+  uint32_t onPassKeyRequest() override { return BLE_PIN; }
+  void onAuthenticationComplete(ble_gap_conn_desc *d) override {
+    if (d->sec_state.encrypted && d->sec_state.authenticated) {
+      bleAuthed = true;
+      bleActivity = true;  // a fresh connection gets the full idle window
+      pairFails = 0;
+    } else {
+      pairFails = pairFails + 1;
+      kickPeer = true;
+    }
   }
 };
 
@@ -338,10 +366,15 @@ static void serviceBle() {
       size_t n = scenes::downloadChunk(sceneDoc, sceneDocLen, m.data, m.len, out, sizeof(out));
       if (n) {
         scenesChar->setValue(out, n);
-        if (bleConnected) scenesChar->notify();
+        if (bleAuthed) scenesChar->notify();
       } else {
         Serial.println("ble: bad download request");
       }
+    } else if (m.len == 1 && m.data[0] == 0x31) {
+      // Forget every paired phone. Only a paired phone can send this.
+      bonds::clear();
+      Serial.println("ble: all paired phones forgotten");
+      kickPeer = true;  // this phone's key is gone too
     } else if (m.len == 3 && m.data[0] == 0x30) {
       // Sleep-after-idle seconds (little endian). Clamped, saved, and echoed
       // in the status, so the app shows what the board really uses.
@@ -369,27 +402,43 @@ static void serviceBle() {
   }
 }
 
+// Reads and writes need an encrypted link whose key came from PIN pairing;
+// the stack refuses them otherwise, and iOS then asks for the PIN.
+static const uint32_t PAIRED = BLECharacteristic::PROPERTY_READ_ENC | BLECharacteristic::PROPERTY_READ_AUTHEN |
+                               BLECharacteristic::PROPERTY_WRITE_ENC | BLECharacteristic::PROPERTY_WRITE_AUTHEN;
+
 static void setupBle() {
   bleQueue = xQueueCreate(40, sizeof(BleMsg));
   BLEDevice::init(BLE_NAME);
+  // Passkey pairing with a fixed PIN: bonded, MITM-protected, Secure Connections.
+  // (Set on NimBLE directly: BLESecurity in core 3.3.0 doesn't link under NimBLE.)
+  // The board "displays" the PIN, so the phone is the one that asks for it;
+  // the PIN itself comes from onPassKeyRequest.
+  ble_hs_cfg.sm_io_cap = BLE_HS_IO_DISPLAY_ONLY;
+  ble_hs_cfg.sm_bonding = 1;
+  ble_hs_cfg.sm_mitm = 1;
+  ble_hs_cfg.sm_sc = 1;
+  ble_hs_cfg.sm_our_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
+  ble_hs_cfg.sm_their_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
+  bonds::begin(prefs);
   server = BLEDevice::createServer();
   server->setCallbacks(new ServerCallbacks());
 
   BLEService *svc = server->createService(SERVICE_UUID);
   controlChar = svc->createCharacteristic(
-      CONTROL_UUID, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_NOTIFY);
+      CONTROL_UUID, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_NOTIFY | PAIRED);
   controlChar->setCallbacks(new QueueCallbacks(0));
   publishControl(false);
 
-  scenesChar = svc->createCharacteristic(SCENES_UUID, BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_NOTIFY);
+  scenesChar = svc->createCharacteristic(SCENES_UUID, BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_NOTIFY | PAIRED);
   scenesChar->setCallbacks(new QueueCallbacks(1));
 
-  statusChar = svc->createCharacteristic(STATUS_UUID, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
+  statusChar = svc->createCharacteristic(STATUS_UUID, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY | PAIRED);
   uint8_t st[STATUS_LEN];
   buildStatus(st);
   statusChar->setValue(st, STATUS_LEN);
 
-  BLECharacteristic *info = svc->createCharacteristic(INFO_UUID, BLECharacteristic::PROPERTY_READ);
+  BLECharacteristic *info = svc->createCharacteristic(INFO_UUID, BLECharacteristic::PROPERTY_READ | PAIRED);
   char infoStr[112];
   snprintf(infoStr, sizeof(infoStr), "%s %s; R=GPIO%u G=GPIO%u B=GPIO%u W=GPIO%u; CAN RX=GPIO%d", FW_NAME,
            FW_VERSION, CH_PINS[0], CH_PINS[1], CH_PINS[2], CH_PINS[3], (int)PIN_CAN_RX);
@@ -609,7 +658,7 @@ static void handleCommand(char *line) {
     printCar();
   } else if (!strcmp(line, "help")) {
     Serial.println("commands: ?  routines  mode auto|off  sim <driver|passenger|rl|rr> <open|closed|locked|unlocked>");
-    Serial.println("          sim power <off|acc|on|run>  sim alarm <armed|disarmed>  can  test  info  sleep  autosleep on|off");
+    Serial.println("          sim power <off|acc|on|run>  sim alarm <armed|disarmed>  can  test  info  sleep  autosleep on|off  unpair");
   } else if (!strcmp(line, "routines")) {
     printRoutines();
   } else if (!strcmp(line, "mode auto") || !strcmp(line, "mode off")) {
@@ -626,10 +675,17 @@ static void handleCommand(char *line) {
   } else if (!strcmp(line, "autosleep on") || !strcmp(line, "autosleep off")) {
     autoSleep = !strcmp(line, "autosleep on");
     Serial.printf("autosleep %s (not saved; on again after reset)\n", autoSleep ? "on" : "off");
+  } else if (!strcmp(line, "unpair")) {
+    bonds::clear();
+    pairFails = 0;
+    Serial.println("ble: all paired phones forgotten; forget oliverkl in the phone's Bluetooth settings too");
+    if (bleConnected) kickPeer = true;
   } else if (!strcmp(line, "info")) {
     Serial.printf("%s %s, pins R%u G%u B%u W%u, PWM %luHz/%ubit, CAN RX GPIO%d 125k listen-only\n", FW_NAME,
                   FW_VERSION, CH_PINS[0], CH_PINS[1], CH_PINS[2], CH_PINS[3], (unsigned long)PWM_FREQ_HZ, PWM_BITS,
                   (int)PIN_CAN_RX);
+    Serial.printf("ble: %d paired phone(s), %u wrong PIN(s) since boot%s\n", bonds::phones(), pairFails,
+                  pairFails >= PAIR_FAIL_LIMIT ? ", new phones locked out until the next wake" : "");
   } else if (!strcmp(line, "test")) {
     channelTest();
   } else {
@@ -708,6 +764,11 @@ void loop() {
   serviceStatus();
   serviceStatusLed();
   serviceSleep();
+  if (kickPeer) {
+    kickPeer = false;
+    delay(100);  // let a pending write response go out first
+    if (bleConnected) server->disconnect(server->getConnId());
+  }
   if (needAdvertise) {
     needAdvertise = false;
     delay(100);

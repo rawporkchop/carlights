@@ -21,6 +21,13 @@ final class BLEManager: NSObject, ObservableObject {
     @Published private(set) var status: CarStatus?
     @Published private(set) var firmwareInfo: String?
 
+    /// Why the app stopped trying to connect; nil while all is well.
+    enum PairingProblem: Equatable {
+        case failed     // wrong PIN, or pairing cancelled
+        case forgotten  // the board no longer has this phone's key
+    }
+    @Published private(set) var pairingProblem: PairingProblem?
+
     /// Called with what the board holds (after a download, or when the board
     /// reports a control change). Any of the values may be nil.
     var onBoardState: ((_ presets: [Preset]?, _ selected: Int?, _ autoMode: Bool?) -> Void)?
@@ -55,6 +62,9 @@ final class BLEManager: NSObject, ObservableObject {
             let args = ProcessInfo.processInfo.arguments
             if args.contains("-asleep") {
                 link = .connecting
+            } else if args.contains("-pairfail") || args.contains("-unpaired") {
+                link = .connecting
+                pairingProblem = args.contains("-pairfail") ? .failed : .forgotten
             } else if args.contains("-loading") {
                 link = .connected
             } else {
@@ -106,13 +116,41 @@ final class BLEManager: NSObject, ObservableObject {
         if !writing && !pingInFlight { writeNext() }
     }
 
-    func forgetDevice() {
-        UserDefaults.standard.removeObject(forKey: savedKey)
-        let old = peripheral
-        resetLink()
-        peripheral = nil
-        if let old { central?.cancelPeripheralConnection(old) }
+    /// Try again after a pairing problem (a new PIN prompt, or after the
+    /// board was forgotten in Settings › Bluetooth).
+    func retryPairing() {
+        pairingProblem = nil
         startConnecting()
+    }
+
+    /// Make the board forget every paired phone, this one included. iOS keeps
+    /// its own copy of the key, which only Settings › Bluetooth can remove.
+    func forgetAllPhones() {
+        guard synced, let sc = scenesChar else { return }
+        queue.append((sc, Data([0x31])))
+        if !writing && !pingInFlight { writeNext() }
+        pairingProblem = .forgotten  // the board drops the link; don't reconnect
+        UserDefaults.standard.removeObject(forKey: savedKey)
+    }
+
+    /// Stop connecting and say why.
+    private func stopForPairing(_ problem: PairingProblem, _ p: CBPeripheral) {
+        if pairingProblem == nil { pairingProblem = problem }
+        central?.cancelPeripheralConnection(p)
+    }
+
+    private static func pairingProblem(from error: Error?) -> PairingProblem? {
+        if let e = error as? CBError {
+            switch e.code {
+            case .peerRemovedPairingInformation: return .forgotten
+            case .encryptionTimedOut: return .failed
+            default: return nil
+            }
+        }
+        if let e = error as? CBATTError, e.code == .insufficientAuthentication || e.code == .insufficientEncryption {
+            return .failed
+        }
+        return nil
     }
 
     private func flushSync() {
@@ -202,7 +240,7 @@ final class BLEManager: NSObject, ObservableObject {
     // MARK: - Connection
 
     private func startConnecting() {
-        guard let central, central.state == .poweredOn else { return }
+        guard let central, central.state == .poweredOn, pairingProblem == nil else { return }
         if let idString = UserDefaults.standard.string(forKey: savedKey), let id = UUID(uuidString: idString),
            let p = central.retrievePeripherals(withIdentifiers: [id]).first {
             connect(p)
@@ -262,13 +300,15 @@ extension BLEManager: CBCentralManagerDelegate {
     func centralManager(_ central: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) {
         guard p == peripheral else { return }
         resetLink()
-        connect(p)
+        if let problem = Self.pairingProblem(from: error), pairingProblem == nil { pairingProblem = problem }
+        if pairingProblem == nil { connect(p) }
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
         guard p == peripheral else { return }
         resetLink()
-        connect(p)
+        if let problem = Self.pairingProblem(from: error), pairingProblem == nil { pairingProblem = problem }
+        if pairingProblem == nil { connect(p) }  // no reconnect loop against a refusing board
     }
 }
 
@@ -313,6 +353,7 @@ extension BLEManager: CBPeripheralDelegate {
     }
 
     func peripheral(_ p: CBPeripheral, didUpdateValueFor c: CBCharacteristic, error: Error?) {
+        if let problem = Self.pairingProblem(from: error) { return stopForPairing(problem, p) }
         guard error == nil, let data = c.value else { return }
         switch c.uuid {
         case Self.statusUUID:

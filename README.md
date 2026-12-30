@@ -10,6 +10,11 @@ I wanted OEM+ footwell lights in my 11th-gen Honda Civic Si. If anyone has been 
   <img src="assets/ledstrips.jpeg" alt="LED strips" width="440">
 </p>
 
+<div align="center">
+    <img src="assets/footlights.jpeg"
+</div>
+
+
 ## A brief introduction
 
 My previous mechanic experience on cars was on my 1985 Volvo 245. That car is old, and it does not have any _real_ interface to talk to the ECU. My projects were primarily mechanical. (R12 AC from scratch, idle control valve, etc). My first thought, then, was to hook relays and fader modules to the dome-light, so that my footwell LEDs would turn on when I opened the door. My dad, confused to what I was doing, walked in and asked why a CS major was working with analog.

@@ -123,6 +123,7 @@ static BLECharacteristic *controlChar, *scenesChar, *statusChar;
 static volatile bool bleConnected = false;
 static volatile bool bleAuthed = false;     // link encrypted with a PIN-paired key
 static volatile uint8_t pairFails = 0;      // wrong PINs since boot
+static volatile bool pinAttempt = false;    // this connection is doing PIN pairing
 static volatile bool kickPeer = false;      // drop the link (locked out, or bonds cleared)
 static volatile bool markValid = false;     // a paired phone connected: keep this firmware
 static volatile bool needAdvertise = false;
@@ -315,6 +316,7 @@ struct OtaReply { uint8_t len; uint8_t b[6]; };
 static QueueHandle_t otaReplies;
 static volatile bool otaActive = false;
 static volatile bool otaRestart = false;
+static volatile bool otaFinish = false;  // finish requested; done in loop()
 static uint32_t otaSize = 0, otaWritten = 0;
 
 static void otaReply(std::initializer_list<uint8_t> bytes) {
@@ -371,18 +373,13 @@ class OtaCallbacks : public BLECharacteristicCallbacks {
         if (otaWritten / 16384 != before / 16384) otaReply32(0x82, otaWritten);
         return;
       }
-      case 0x03: {
+      case 0x03:
         if (!otaActive || otaWritten != otaSize) return otaFail(1);
+        // Verifying the image needs more stack than the BLE host task has
+        // (5 KB), so loop() (8 KB) does it.
         otaActive = false;
-        if (!Update.end()) {  // checks the MD5 and the image, then sets the boot slot
-          Serial.printf("ota: rejected (%s)\n", Update.errorString());
-          return otaReply({0x83, 4});
-        }
-        Serial.println("ota: image verified, restarting into it");
-        otaReply({0x83, 0});
-        otaRestart = true;
+        otaFinish = true;
         return;
-      }
       case 0x04:
         if (otaActive) Update.abort();
         otaActive = false;
@@ -402,6 +399,7 @@ class ServerCallbacks : public BLEServerCallbacks {
   void onConnect(BLEServer *, ble_gap_conn_desc *d) override {
     bleConnected = true;
     bleAuthed = false;
+    pinAttempt = false;
     // After too many wrong PINs, only phones that already paired get in.
     if (pairFails >= PAIR_FAIL_LIMIT && !bonds::isBonded(d->peer_id_addr)) kickPeer = true;
     // No bleActivity here: only a paired phone keeps the board awake.
@@ -415,7 +413,11 @@ class ServerCallbacks : public BLEServerCallbacks {
     bleAuthed = false;
     needAdvertise = true;
   }
-  uint32_t onPassKeyRequest() override { return BLE_PIN; }
+  // NimBLE asks for the passkey only when a phone is pairing with the PIN.
+  uint32_t onPassKeyRequest() override {
+    pinAttempt = true;
+    return BLE_PIN;
+  }
   void onAuthenticationComplete(ble_gap_conn_desc *d) override {
     if (d->sec_state.encrypted && d->sec_state.authenticated) {
       bleAuthed = true;
@@ -423,7 +425,10 @@ class ServerCallbacks : public BLEServerCallbacks {
       pairFails = 0;
       markValid = true;
     } else {
-      pairFails = pairFails + 1;
+      // Only a failed PIN entry counts towards the lockout. A phone using a
+      // key the board no longer has (after Forget all phones) also fails
+      // here, and must not lock its owner out of pairing again.
+      if (pinAttempt) pairFails = pairFails + 1;
       kickPeer = true;
     }
   }
@@ -887,6 +892,17 @@ void loop() {
   serviceStatus();
   serviceStatusLed();
   serviceSleep();
+  if (otaFinish) {
+    otaFinish = false;
+    if (Update.end()) {  // checks the MD5 and the image, then sets the boot slot
+      Serial.println("ota: image verified, restarting into it");
+      otaReply({0x83, 0});
+      otaRestart = true;
+    } else {
+      Serial.printf("ota: rejected (%s)\n", Update.errorString());
+      otaReply({0x83, 4});
+    }
+  }
   OtaReply r;
   while (otaReplies && xQueueReceive(otaReplies, &r, 0) == pdTRUE) {
     otaChar->setValue(r.b, r.len);

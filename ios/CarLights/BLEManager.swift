@@ -237,6 +237,7 @@ final class BLEManager: NSObject, ObservableObject {
         update = .failed(why + " The board kept its current firmware.")
         otaImage = Data()
         UIApplication.shared.isIdleTimerDisabled = false
+        if pending != nil { flushSync() }  // edits made during the update
     }
 
     /// Try again after a pairing problem (a new PIN prompt, or after the
@@ -510,7 +511,14 @@ extension BLEManager: CBPeripheralDelegate {
         case Self.infoUUID:
             firmwareInfo = String(data: data, encoding: .utf8)
             // Back after an update's restart: report the version it now runs.
-            if update == .restarting, let v = boardVersion { update = .done(v) }
+            // If the new firmware failed its trial, the bootloader went back.
+            if update == .restarting, let v = boardVersion {
+                if v == Self.bundledFirmware?.version {
+                    update = .done(v)
+                } else {
+                    update = .failed("The new firmware didn't start, so the board went back to \(v).")
+                }
+            }
         case Self.otaUUID:
             handleOtaReply(data)
         default:

@@ -23,6 +23,10 @@ final class BLEManager: NSObject, ObservableObject {
     @Published private(set) var synced = false
     @Published private(set) var status: CarStatus?
     @Published private(set) var firmwareInfo: String?
+    /// The board's info couldn't be read even though the link works: iOS is
+    /// using an outdated copy of the board's characteristics (from before a
+    /// firmware update that moved them). Only re-pairing clears it.
+    @Published private(set) var staleCharacteristics = false
 
     /// What decides when each routine is active (trigger, delays, enabled),
     /// per scene, as the board has it. The status's routine index only maps
@@ -598,6 +602,7 @@ extension BLEManager: CBPeripheralDelegate {
 
     func peripheral(_ p: CBPeripheral, didUpdateValueFor c: CBCharacteristic, error: Error?) {
         if let problem = Self.pairingProblem(from: error) { return stopForPairing(problem, p) }
+        if error != nil, c.uuid == Self.infoUUID { staleCharacteristics = true }
         guard error == nil, let data = c.value else { return }
         switch c.uuid {
         case Self.statusUUID:
@@ -609,6 +614,7 @@ extension BLEManager: CBPeripheralDelegate {
             handleChunk(data)
         case Self.infoUUID:
             firmwareInfo = String(data: data, encoding: .utf8)
+            staleCharacteristics = false
             // Back after an update's restart: report the version it now runs.
             // If the new firmware failed its trial, the bootloader went back.
             if update == .restarting, let v = boardVersion {

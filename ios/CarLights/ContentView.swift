@@ -247,6 +247,11 @@ private struct BoardMenu: View {
                 Text(ble.synced ? "Update the board firmware to change sleep"
                      : ble.link == .connected ? "Connected, loading scenes…" : "Board asleep")
             }
+            if ble.staleCharacteristics && ble.boardVersion == nil {
+                Section("Firmware") {
+                    Text("iPhone has an old copy of the board's settings. Forget oliverkl in Settings › Bluetooth, then reopen the app and pair with the PIN.")
+                }
+            }
             if let fw = BLEManager.bundledFirmware, let board = ble.boardVersion {
                 Section("Firmware \(board)") {
                     if board != fw.version {

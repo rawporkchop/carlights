@@ -83,7 +83,11 @@ final class BLEManager: NSObject, ObservableObject {
         return head.split(separator: " ").last.map(String.init)
     }
     /// The board can take updates over Bluetooth (it has the ota characteristic).
-    var canUpdateFirmware: Bool { synced && otaChar != nil && Self.bundledFirmware != nil && update == nil }
+    /// Doesn't wait for the scenes: an update must still be possible when
+    /// syncing them is what's broken.
+    var canUpdateFirmware: Bool {
+        link == .connected && otaChar != nil && boardVersion != nil && Self.bundledFirmware != nil && update == nil
+    }
 
     private var otaImage = Data()
     private var otaSent = 0
@@ -218,6 +222,10 @@ final class BLEManager: NSObject, ObservableObject {
         var begin = Data([0x01, UInt8(n & 0xFF), UInt8(n >> 8 & 0xFF), UInt8(n >> 16 & 0xFF), UInt8(n >> 24)])
         begin.append(contentsOf: md5)
         update = .starting
+        // A scene download still running would compete for the link; the
+        // board's restart ends with a fresh sync anyway.
+        downloading = false
+        downloadWatchdog?.cancel()
         UIApplication.shared.isIdleTimerDisabled = true  // the screen locking would pause it
         per.writeValue(begin, for: oc, type: .withResponse)
     }
@@ -281,6 +289,7 @@ final class BLEManager: NSObject, ObservableObject {
         otaImage = Data()
         UIApplication.shared.isIdleTimerDisabled = false
         if pending != nil { flushSync() }  // edits made during the update
+        if !synced, link == .connected, scenesChar != nil { startDownload() }  // it was set aside for the update
     }
 
     /// Try again after a pairing problem (a new PIN prompt, or after the
@@ -387,7 +396,7 @@ final class BLEManager: NSObject, ObservableObject {
     private func armDownloadWatchdog() {
         downloadWatchdog?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            guard let self, self.downloading, self.link == .connected else { return }
+            guard let self, self.downloading, self.link == .connected, !self.updating else { return }
             self.downloadRetries += 1
             if self.downloadRetries <= 3 {
                 self.startDownload()

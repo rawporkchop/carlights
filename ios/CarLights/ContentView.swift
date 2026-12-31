@@ -244,7 +244,8 @@ private struct BoardMenu: View {
                     .labelsHidden()
                 }
             } else {
-                Text(ble.synced ? "Update the board firmware to change sleep" : "Board asleep")
+                Text(ble.synced ? "Update the board firmware to change sleep"
+                     : ble.link == .connected ? "Connected, loading scenes…" : "Board asleep")
             }
             if let fw = BLEManager.bundledFirmware, let board = ble.boardVersion {
                 Section("Firmware \(board)") {

@@ -377,6 +377,26 @@ final class BLEManager: NSObject, ObservableObject {
         download = Data()
         downloading = true
         requestChunk(offset: 0)
+        armDownloadWatchdog()
+    }
+
+    // A chunk reply can be lost (the services changing under it, a dropped
+    // notification). Without this the app would wait for it forever.
+    private var downloadWatchdog: DispatchWorkItem?
+    private var downloadRetries = 0
+    private func armDownloadWatchdog() {
+        downloadWatchdog?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.downloading, self.link == .connected else { return }
+            self.downloadRetries += 1
+            if self.downloadRetries <= 3 {
+                self.startDownload()
+            } else if let p = self.peripheral {
+                self.central?.cancelPeripheralConnection(p)  // start over with a fresh connection
+            }
+        }
+        downloadWatchdog = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
     }
 
     private func handleChunk(_ v: Data) {
@@ -387,9 +407,12 @@ final class BLEManager: NSObject, ObservableObject {
         download.append(contentsOf: b[5...])
         if download.count < total {
             requestChunk(offset: download.count)
+            armDownloadWatchdog()
             return
         }
         downloading = false
+        downloadWatchdog?.cancel()
+        downloadRetries = 0
         guard let presets = SceneDoc.decode(download) else { return }
         boardDoc = download
         publishBoardTimings()
@@ -444,6 +467,8 @@ final class BLEManager: NSObject, ObservableObject {
         queue = []
         writing = false
         downloading = false
+        downloadWatchdog?.cancel()
+        downloadRetries = 0
         download = Data()
         boardDoc = nil
         boardControl = nil
@@ -508,6 +533,10 @@ extension BLEManager: CBPeripheralDelegate {
     /// iOS keeps using its cached list and misses new characteristics.
     func peripheral(_ p: CBPeripheral, didModifyServices invalidatedServices: [CBService]) {
         guard p == peripheral, invalidatedServices.contains(where: { $0.uuid == Self.serviceUUID }) else { return }
+        // Everything in flight went to characteristics that no longer exist:
+        // drop it and sync again from scratch once they're found again.
+        onLogLinkLost?()
+        resetLink()
         p.discoverServices([Self.serviceUUID])
     }
 
@@ -554,7 +583,8 @@ extension BLEManager: CBPeripheralDelegate {
 
     func peripheral(_ p: CBPeripheral, didUpdateNotificationStateFor c: CBCharacteristic, error: Error?) {
         // Ask for the scenes once their notifications (the replies) are on.
-        if c.uuid == Self.scenesUUID, c.isNotifying, !synced, !downloading { startDownload() }
+        // A fresh subscription means a fresh characteristic: restart any download.
+        if c.uuid == Self.scenesUUID, c.isNotifying, !synced { startDownload() }
     }
 
     func peripheral(_ p: CBPeripheral, didUpdateValueFor c: CBCharacteristic, error: Error?) {

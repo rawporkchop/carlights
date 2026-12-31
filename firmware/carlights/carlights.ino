@@ -39,6 +39,7 @@
 #include <driver/gpio.h>
 #include <driver/twai.h>
 #include <esp_sleep.h>
+#include <services/gatt/ble_svc_gatt.h>
 #include <freertos/queue.h>
 #include <math.h>
 
@@ -999,6 +1000,14 @@ void loop() {
   }
   if (markValid) {
     markValid = false;
+    // iOS caches a paired board's services. After new firmware (which may
+    // add characteristics), tell the phone once that they changed, so it
+    // looks again instead of using its old list.
+    if (prefs.getString("gattver", "") != FW_VERSION) {
+      ble_svc_gatt_changed(0x0001, 0xFFFF);
+      prefs.putString("gattver", FW_VERSION);
+      Serial.println("ble: told the phone the services changed");
+    }
     esp_ota_img_states_t st;
     if (esp_ota_get_state_partition(esp_ota_get_running_partition(), &st) == ESP_OK && st == ESP_OTA_IMG_PENDING_VERIFY) {
       esp_ota_mark_app_valid_cancel_rollback();

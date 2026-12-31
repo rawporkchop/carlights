@@ -504,6 +504,13 @@ extension BLEManager: CBPeripheralDelegate {
         pumpFirmware()
     }
 
+    /// The board's services changed (new firmware): look them up again, or
+    /// iOS keeps using its cached list and misses new characteristics.
+    func peripheral(_ p: CBPeripheral, didModifyServices invalidatedServices: [CBService]) {
+        guard p == peripheral, invalidatedServices.contains(where: { $0.uuid == Self.serviceUUID }) else { return }
+        p.discoverServices([Self.serviceUUID])
+    }
+
     func peripheral(_ p: CBPeripheral, didDiscoverServices error: Error?) {
         guard let svc = p.services?.first(where: { $0.uuid == Self.serviceUUID }) else {
             central?.cancelPeripheralConnection(p)

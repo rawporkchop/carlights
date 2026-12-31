@@ -74,10 +74,13 @@ struct CarView: View {
 
     @ViewBuilder
     private var badges: some View {
-        if let status, status.powerLabel != nil || status.armed || lockText != nil {
+        if let status, status.powerLabel != nil || status.armed || lockText != nil || status.driveModeLabel != nil {
             HStack(spacing: 10) {
                 if let power = status.powerLabel {
                     Label(power, systemImage: "bolt.fill")
+                }
+                if let mode = status.driveModeLabel {
+                    Label(mode, systemImage: "gauge.with.dots.needle.67percent")
                 }
                 if let lockText {
                     Label(lockText, systemImage: lockText == "Locked" ? "lock.fill" : "lock.open.fill")
@@ -110,6 +113,7 @@ struct CarView: View {
         var parts = [open.isEmpty ? "All doors closed" : "Open: " + open.joined(separator: ", ")]
         if let lockText { parts.append(lockText) }
         if let power = status.powerLabel { parts.append(power) }
+        if let mode = status.driveModeLabel { parts.append(mode + " mode") }
         return parts.joined(separator: ". ")
     }
 }

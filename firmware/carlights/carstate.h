@@ -20,7 +20,31 @@ enum : uint32_t {
   ID_LOCK_RR = 0x12F84218,      // byte0: 0x00 locked, 0x80 unlocked
   ID_SECURITY = 0x12F81018,     // byte1: 00 disarmed, 80 arming, 40 armed
   ID_FOB = 0x0EF81218,          // byte0: 04 unlock driver, 02 unlock all, 01 lock
+  ID_DRIVE_MODE = 0x0EF99550,   // byte0 high nibble: 0 Normal, 2 Sport, F Individual (every 100 ms)
 };
+
+// Drive mode, decoded from ID_DRIVE_MODE (found with the app's CAN log:
+// byte0 was 02 / 22 / F2; byte3 bit1 pulses for ~200 ms at each change).
+enum DriveMode : int8_t { DRIVE_UNKNOWN = -1, DRIVE_NORMAL = 0, DRIVE_SPORT = 1, DRIVE_INDIVIDUAL = 2, DRIVE_OTHER = 3 };
+
+static inline DriveMode driveModeFrom(uint8_t b0) {
+  switch (b0 >> 4) {
+    case 0x0: return DRIVE_NORMAL;
+    case 0x2: return DRIVE_SPORT;
+    case 0xF: return DRIVE_INDIVIDUAL;
+    default: return DRIVE_OTHER;
+  }
+}
+
+static inline const char *driveModeName(int v) {
+  switch (v) {
+    case DRIVE_NORMAL: return "normal";
+    case DRIVE_SPORT: return "sport";
+    case DRIVE_INDIVIDUAL: return "individual";
+    case DRIVE_UNKNOWN: return "unknown";
+    default: return "other";
+  }
+}
 
 enum Door : uint8_t { DRIVER, PASSENGER, REAR_LEFT, REAR_RIGHT, DOOR_COUNT };
 static const char *const DOOR_NAMES[DOOR_COUNT] = {"driver", "passenger", "rear-left", "rear-right"};
@@ -64,6 +88,8 @@ struct State {
   int8_t unlocked[DOOR_COUNT] = {-1, -1, -1, -1};  // -1 unknown, 0 locked, 1 unlocked
   int security = -1;
   int lastFob = -1;
+  int driveMode = DRIVE_UNKNOWN;
+  int driveModeRaw = -1;  // byte0 as received
   uint32_t frames = 0;
 
   bool accessoryOn() const { return powerMode == 0x07 || powerMode == 0x08 || powerMode == 0x09; }
@@ -114,6 +140,14 @@ struct State {
         if (len > 0) {
           lastFob = d[0];
           snprintf(buf, sizeof(buf), "fob: %s (0x%02X)", fobName(d[0]), d[0]);
+          ev(buf);
+        }
+        break;
+      case ID_DRIVE_MODE:
+        if (len > 0 && d[0] != driveModeRaw) {
+          driveModeRaw = d[0];
+          driveMode = driveModeFrom(d[0]);
+          snprintf(buf, sizeof(buf), "drive mode -> %s (0x%02X)", driveModeName(driveMode), d[0]);
           ev(buf);
         }
         break;

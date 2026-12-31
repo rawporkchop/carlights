@@ -4,7 +4,7 @@ import SwiftUI
 // MARK: - Triggers (mirror firmware routines.h)
 
 enum Trigger: String, Codable, CaseIterable, Identifiable {
-    case always, anyDoor, driverDoor, passengerDoor, rearLeftDoor, rearRightDoor, power, alarm
+    case always, anyDoor, driverDoor, passengerDoor, rearLeftDoor, rearRightDoor, power, alarm, driveMode
 
     var id: String { rawValue }
 
@@ -18,6 +18,7 @@ enum Trigger: String, Codable, CaseIterable, Identifiable {
         case .rearRightDoor: return 5
         case .power: return 6
         case .alarm: return 7
+        case .driveMode: return 8  // firmware 0.7.3+
         }
     }
 
@@ -31,6 +32,7 @@ enum Trigger: String, Codable, CaseIterable, Identifiable {
         case .rearRightDoor: return "Rear right door"
         case .power: return "Power"
         case .alarm: return "Alarm"
+        case .driveMode: return "Drive mode"
         }
     }
 
@@ -39,6 +41,7 @@ enum Trigger: String, Codable, CaseIterable, Identifiable {
         case .always: return []
         case .power: return [.off, .accessory, .ignition, .running]
         case .alarm: return [.armed, .disarmed]
+        case .driveMode: return [.normal, .sport, .individual]
         default: return [.open, .closed, .locked, .unlocked]
         }
     }
@@ -48,14 +51,15 @@ enum TriggerState: String, Codable, CaseIterable, Identifiable {
     case open, closed, locked, unlocked
     case off, accessory, ignition, running
     case armed, disarmed
+    case normal, sport, individual
 
     var id: String { rawValue }
 
     var wire: UInt8 {
         switch self {
-        case .open, .off, .armed: return 0
-        case .closed, .accessory, .disarmed: return 1
-        case .locked, .ignition: return 2
+        case .open, .off, .armed, .normal: return 0
+        case .closed, .accessory, .disarmed, .sport: return 1
+        case .locked, .ignition, .individual: return 2
         case .unlocked, .running: return 3
         }
     }
@@ -340,6 +344,8 @@ struct CarStatus: Equatable {
     var sleepSeconds: Int?
     /// The scene activeIndex refers to (the board's active scene).
     var activeScene: Int?
+    /// 0 normal, 1 sport, 2 individual, 3 other (firmware 0.7.3+; nil if unknown).
+    var driveMode: Int?
 
     init() {}
 
@@ -358,6 +364,7 @@ struct CarStatus: Equatable {
         r = d[7]; g = d[8]; b = d[9]; w = d[10]; brightness = d[11]
         if d.count >= 13 { activeScene = Int(d[12]) }
         if d.count >= 15 { sleepSeconds = Int(d[13]) | Int(d[14]) << 8 }
+        if d.count >= 16, d[15] != 0xFF { driveMode = Int(d[15]) }
     }
 
     var powerLabel: String? {
@@ -373,6 +380,15 @@ struct CarStatus: Equatable {
     }
 
     var armed: Bool { security == 0x40 }
+
+    /// Shown only when it isn't Normal, to keep the badge short.
+    var driveModeLabel: String? {
+        switch driveMode {
+        case 1: return "Sport"
+        case 2: return "Individual"
+        default: return nil
+        }
+    }
 
     var isLit: Bool { brightness > 0 && (r | g | b | w) > 0 }
 
@@ -395,6 +411,7 @@ struct CarStatus: Equatable {
         s.w = UInt8(c.white * 255); s.brightness = 255
         s.sleepSeconds = 60
         s.activeScene = 0
+        s.driveMode = 1
         return s
     }()
 }

@@ -86,6 +86,17 @@ final class BLEManager: NSObject, ObservableObject {
         let head = info.split(separator: ";").first ?? ""
         return head.split(separator: " ").last.map(String.init)
     }
+    /// Drive mode triggers need firmware 0.7.3; older boards reject them.
+    var supportsDriveMode: Bool { isDemo || Self.version(boardVersion ?? "0", atLeast: "0.7.3") }
+    static func version(_ v: String, atLeast min: String) -> Bool {
+        let a = v.split(separator: ".").map { Int($0) ?? 0 }, b = min.split(separator: ".").map { Int($0) ?? 0 }
+        for i in 0..<max(a.count, b.count) {
+            let x = i < a.count ? a[i] : 0, y = i < b.count ? b[i] : 0
+            if x != y { return x > y }
+        }
+        return true
+    }
+
     /// The board can take updates over Bluetooth (it has the ota characteristic).
     /// Doesn't wait for the scenes: an update must still be possible when
     /// syncing them is what's broken.

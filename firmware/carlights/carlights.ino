@@ -21,7 +21,7 @@
 // mode; phones download them on connect and upload their edits.
 //   control (read/write/notify)  2 bytes: mode (0 off, 1 auto), active scene
 //   scenes  (write/notify)       chunked upload/download, see scenes.h
-//   status  (read/notify)        15 bytes: car state + what the LEDs show
+//   status  (read/notify)        16 bytes: car state + what the LEDs show
 //   info     (read)              firmware name, version, pins
 //   ota      (write/notify)      firmware update, see below
 //   log      (write/notify)      raw CAN frames for the app's log, see canlog.h
@@ -59,7 +59,7 @@
 static_assert(BLE_PIN >= 0 && BLE_PIN <= 999999, "BLE_PIN must be 6 digits");
 // Wrong PINs allowed per wake before the board stops accepting new phones.
 static const uint8_t PAIR_FAIL_LIMIT = 5;
-#define FW_VERSION "0.7.2"
+#define FW_VERSION "0.7.3"
 
 // ---------------------------------------------------------------- hardware --
 static const uint8_t CH_PINS[4] = {10, 7, 20, 6};  // R, G, B, W
@@ -278,7 +278,7 @@ static void printRoutines() {
 // [3] doors unlocked: same layout  [4] security (0xFF unknown)
 // [5] routine shown (0xFF none)  [6] mode  [7..10] R G B W  [11] brightness
 // [12] active scene  [13..14] sleep-after-idle seconds, little endian
-static const size_t STATUS_LEN = 15;
+static const size_t STATUS_LEN = 16;
 
 static void buildStatus(uint8_t *b) {
   b[0] = (canRunning && carState.frames && millis() - lastFrameMs < 2000) ? 0x01 : 0x00;
@@ -296,6 +296,7 @@ static void buildStatus(uint8_t *b) {
   b[12] = activeScene;
   b[13] = sleepAfterIdleS & 0xFF;
   b[14] = sleepAfterIdleS >> 8;
+  b[15] = carState.driveMode < 0 ? 0xFF : (uint8_t)carState.driveMode;  // 0 normal, 1 sport, 2 individual, 3 other
 }
 
 static void serviceStatus() {
@@ -683,8 +684,8 @@ static void printCar() {
                 (unsigned long)st.rx_missed_count, (unsigned long)(millis() - lastActivityMs),
                 autoSleep ? "on" : "off", sleepAfterIdleS, HWCDC::isPlugged() ? "host" : "none");
   Serial.printf("can: GPIO%d reads %s\n", (int)PIN_CAN_RX, digitalRead(PIN_CAN_RX) ? "HIGH" : "LOW");
-  Serial.printf("car: power=%s security=%s\n", car::powerModeName(carState.powerMode),
-                car::securityName(carState.security));
+  Serial.printf("car: power=%s security=%s drive=%s\n", car::powerModeName(carState.powerMode),
+                car::securityName(carState.security), car::driveModeName(carState.driveMode));
   for (int i = 0; i < car::DOOR_COUNT; i++) {
     const int8_t o = carState.doorOpen[i], u = carState.unlocked[i];
     Serial.printf("car: %-10s %-7s %s\n", car::DOOR_NAMES[i], o < 0 ? "?" : (o ? "OPEN" : "closed"),
@@ -877,6 +878,13 @@ static bool simCommand(const char *line) {
     else return false;
     return true;
   }
+  if (!strcmp(what, "drive")) {
+    if (!strcmp(val, "normal")) carState.driveMode = car::DRIVE_NORMAL;
+    else if (!strcmp(val, "sport")) carState.driveMode = car::DRIVE_SPORT;
+    else if (!strcmp(val, "individual")) carState.driveMode = car::DRIVE_INDIVIDUAL;
+    else return false;
+    return true;
+  }
   return false;
 }
 
@@ -887,7 +895,8 @@ static void handleCommand(char *line) {
     printCar();
   } else if (!strcmp(line, "help")) {
     Serial.println("commands: ?  routines  mode auto|off  sim <driver|passenger|rl|rr> <open|closed|locked|unlocked>");
-    Serial.println("          sim power <off|acc|on|run>  sim alarm <armed|disarmed>  can  test  info  sleep  autosleep on|off  unpair");
+    Serial.println("          sim power <off|acc|on|run>  sim alarm <armed|disarmed>  sim drive <normal|sport|individual>");
+    Serial.println("          can  test  info  sleep  autosleep on|off  unpair");
   } else if (!strcmp(line, "routines")) {
     printRoutines();
   } else if (!strcmp(line, "mode auto") || !strcmp(line, "mode off")) {
@@ -895,7 +904,7 @@ static void handleCommand(char *line) {
     printRoutines();
   } else if (!strncmp(line, "sim ", 4)) {
     if (simCommand(line)) printCar();
-    else Serial.println("? usage: sim <driver|passenger|rl|rr> <open|closed|locked|unlocked> | sim power <off|acc|on|run> | sim alarm <armed|disarmed>");
+    else Serial.println("? usage: sim <driver|passenger|rl|rr> <open|closed|locked|unlocked> | sim power <off|acc|on|run> | sim alarm <armed|disarmed> | sim drive <normal|sport|individual>");
   } else if (!strcmp(line, "can")) {
     printCar();
   } else if (!strcmp(line, "sleep")) {

@@ -8,8 +8,14 @@ struct ActionCard: View {
     let duplicate: () -> Void
     let delete: () -> Void
 
+    @EnvironmentObject private var ble: BLEManager
     @Environment(\.showsLoadingShimmer) private var showsLoadingShimmer
     @Environment(\.redactionReasons) private var redaction
+
+    /// Drive mode only once the board's firmware understands it.
+    private var triggers: [Trigger] {
+        Trigger.allCases.filter { $0 != .driveMode || ble.supportsDriveMode || action.trigger == .driveMode }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -58,7 +64,7 @@ struct ActionCard: View {
                 Text("while").foregroundStyle(.secondary)
                 Menu {
                     Picker("Trigger", selection: Binding(get: { action.trigger }, set: { action.setTrigger($0) })) {
-                        ForEach(Trigger.allCases) { Text($0.title).tag($0) }
+                        ForEach(triggers) { Text($0.title).tag($0) }
                     }
                 } label: {
                     Text(action.trigger.title).fontWeight(.semibold)

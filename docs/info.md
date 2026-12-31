@@ -160,6 +160,7 @@ itself against the car's CAN data, so it works with no phone nearby.
 | 1 any door, 2 driver, 3 passenger, 4 rear-left, 5 rear-right | 0 open, 1 closed, 2 locked, 3 unlocked |
 | 6 power | 0 off, 1 accessory on (ACC/ON/running), 2 ignition on, 3 engine running |
 | 7 alarm | 0 armed, 1 disarmed |
+| 8 drive mode (0.7.3) | 0 normal, 1 sport, 2 individual |
 
 For "any door", open and unlocked mean at least one door. Closed and locked
 mean all four (and all four known). Car data that isn't known yet never matches.
@@ -171,7 +172,7 @@ mean all four (and all four known). Car data that isn't known yet never matches.
 |---|---|---|
 | control | `77628690-0961-4c2b-8ab8-d1d1d256ae35` | read, write, notify; 2 bytes: mode (0 off, 1 auto), active scene (0-based) |
 | scenes | `b5a65667-b8ed-487c-acd6-4317007ff3f6` | write with response, notify; chunked transfer, see below |
-| status | `8a2892eb-2905-4630-b61d-60323a45e787` | read, notify; 15 bytes, see below |
+| status | `8a2892eb-2905-4630-b61d-60323a45e787` | read, notify; 16 bytes, see below |
 | info | `db9d36d9-f57d-43c0-b5bd-8bffecb8ecc5` | read; firmware name, version, pins |
 
 **Scene document:**
@@ -208,7 +209,7 @@ seconds of quiet before the board sleeps, little-endian. The board clamps it to
 10–300 s, saves it in flash and reports the value it uses in status bytes
 13–14. Firmware before 0.4.2 sends a 13-byte status and has a fixed 10 s.
 
-**Status** (15 bytes, notified at most 10 times a second, and only on change):
+**Status** (16 bytes, notified at most 10 times a second, and only on change):
 
 | Byte | Contents |
 |---|---|
@@ -223,6 +224,7 @@ seconds of quiet before the board sleeps, little-endian. The board clamps it to
 | 11 | brightness shown |
 | 12 | active scene |
 | 13–14 | sleep time in seconds, little-endian |
+| 15 | drive mode: 0 normal, 1 sport, 2 individual, 3 other, FF unknown (0.7.3) |
 
 **Upgrading from 0.3.x:** firmware 0.4.0 turns the single routine stack saved
 by 0.3.x into scene 1.
@@ -324,6 +326,15 @@ stuck.
   `rl` and `rr`.
 - `sim power off|acc|on|run`
 - `sim alarm armed|disarmed`
+- `sim drive normal|sport|individual`
+
+**Drive mode (0.7.3):** from `0x0EF99550` byte 0, sent every 100 ms: high
+nibble 0 = Normal, 2 = Sport, F = Individual (02 / 22 / F2 in the log). Found
+with the app's CAN log by switching modes; byte 3 bit 1 pulses for ~200 ms at
+each change. `0x12F99350` byte 3 (04 / 07 / 0E) and `0x12F99050` byte 0
+(04 / 08 / 00) carry the same thing but only when it changes, so a board
+that wakes later would miss them. The app only offers the trigger when the
+board runs 0.7.3 or later; older firmware would reject the routine.
 
 `routines` lists the stack and marks active routines with `*`. `mode auto|off`
 switches the mode.

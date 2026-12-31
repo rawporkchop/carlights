@@ -57,6 +57,28 @@ int main() {
   car.powerMode = 0x09; CHECK(p.holds(car));
   p.state = POWER_OFF; CHECK(!p.holds(car));
 
+  // ---- drive mode: decoded from 0x0EF99550 byte0 (02 / 22 / F2 in the captured log)
+  {
+    car::State dc;
+    auto quiet = [](const char *) {};
+    Condition sport; sport.source = SRC_DRIVE_MODE; sport.state = DRIVE_IS_SPORT;
+    CHECK(sport.valid());
+    CHECK(!sport.holds(dc));  // unknown until a frame arrives
+    uint8_t f[8] = {0x02, 0x00, 0x02, 0x01, 0x80, 0x00, 0x81, 0x00};
+    dc.apply(car::ID_DRIVE_MODE, true, f, 8, quiet);
+    CHECK(dc.driveMode == car::DRIVE_NORMAL && !sport.holds(dc));
+    f[0] = 0x22; dc.apply(car::ID_DRIVE_MODE, true, f, 8, quiet);
+    CHECK(dc.driveMode == car::DRIVE_SPORT && sport.holds(dc));
+    f[0] = 0xF2; dc.apply(car::ID_DRIVE_MODE, true, f, 8, quiet);
+    Condition indiv; indiv.source = SRC_DRIVE_MODE; indiv.state = DRIVE_IS_INDIVIDUAL;
+    CHECK(dc.driveMode == car::DRIVE_INDIVIDUAL && indiv.holds(dc) && !sport.holds(dc));
+    f[0] = 0x52; dc.apply(car::ID_DRIVE_MODE, true, f, 8, quiet);
+    CHECK(dc.driveMode == car::DRIVE_OTHER && !sport.holds(dc) && !indiv.holds(dc));
+    dc.apply(car::ID_DRIVE_MODE, false, f, 8, quiet);  // standard id: ignored
+    Condition bad; bad.source = SRC_DRIVE_MODE; bad.state = 3;
+    CHECK(!bad.valid());
+  }
+
   // ---- re-uploads keep the timers of routines whose trigger and timing are unchanged
   {
     car::State c2;

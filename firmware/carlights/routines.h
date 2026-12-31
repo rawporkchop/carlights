@@ -30,6 +30,7 @@ enum Source : uint8_t {
   SRC_REAR_RIGHT_DOOR = 5,
   SRC_POWER = 6,
   SRC_ALARM = 7,
+  SRC_DRIVE_MODE = 8,  // 0.7.3
   SRC_COUNT
 };
 
@@ -37,6 +38,7 @@ enum Source : uint8_t {
 enum DoorState : uint8_t { DOOR_OPEN = 0, DOOR_CLOSED = 1, DOOR_LOCKED = 2, DOOR_UNLOCKED = 3 };
 enum PowerState : uint8_t { POWER_OFF = 0, POWER_ACCESSORY = 1, POWER_IGNITION = 2, POWER_RUNNING = 3 };
 enum AlarmState : uint8_t { ALARM_ARMED = 0, ALARM_DISARMED = 1 };
+enum DriveState : uint8_t { DRIVE_IS_NORMAL = 0, DRIVE_IS_SPORT = 1, DRIVE_IS_INDIVIDUAL = 2 };
 
 struct Look {
   uint8_t rgbw[4];
@@ -58,6 +60,7 @@ class Condition {
     if (source >= SRC_COUNT) return false;
     if (source == SRC_POWER) return state <= POWER_RUNNING;
     if (source == SRC_ALARM) return state <= ALARM_DISARMED;
+    if (source == SRC_DRIVE_MODE) return state <= DRIVE_IS_INDIVIDUAL;
     if (source == SRC_ALWAYS) return true;
     return state <= DOOR_UNLOCKED;
   }
@@ -78,6 +81,8 @@ class Condition {
       case SRC_ALARM:
         if (state == ALARM_ARMED) return c.security == 0x40;
         return c.security == 0x00;
+      case SRC_DRIVE_MODE:  // the states line up with car::DriveMode 0..2
+        return c.driveMode == (int)state;
       case SRC_ANY_DOOR: return anyDoor(c);
       default: return oneDoor(c, (car::Door)(source - SRC_DRIVER_DOOR));
     }

@@ -13,6 +13,7 @@ final class BLEManager: NSObject, ObservableObject {
     static let statusUUID = CBUUID(string: "8A2892EB-2905-4630-B61D-60323A45E787")
     static let infoUUID = CBUUID(string: "DB9D36D9-F57D-43C0-B5BD-8BFFECB8ECC5")
     static let otaUUID = CBUUID(string: "5E1B7C3A-2F4D-4E8B-9A61-0C7D3F2B8E14")
+    static let logUUID = CBUUID(string: "C3E0F4A2-7B19-4D6E-8F35-2A9B1D0E6C47")
 
     enum Link: Equatable { case off, searching, connecting, connected }
 
@@ -100,6 +101,21 @@ final class BLEManager: NSObject, ObservableObject {
     private var controlChar: CBCharacteristic?
     private var scenesChar: CBCharacteristic?
     private var otaChar: CBCharacteristic?  // firmware 0.6.0+
+    private var logChar: CBCharacteristic?  // firmware 0.7.0+
+
+    // MARK: Raw CAN log (see CANLogger)
+
+    /// The board can stream raw CAN frames (firmware 0.7.0+).
+    @Published private(set) var canLog = false
+    /// Each log packet from the board, as it arrives.
+    var onLogPacket: ((Data) -> Void)?
+    /// The link dropped: the board stopped logging.
+    var onLogLinkLost: (() -> Void)?
+
+    func setLogging(_ on: Bool) {
+        guard let per = peripheral, let lc = logChar, link == .connected else { return }
+        per.writeValue(Data([on ? 1 : 0]), for: lc, type: .withResponse)
+    }
     private let savedKey = "rememberedPeripheral.v2"
 
     // What the board holds, as last confirmed.
@@ -144,6 +160,7 @@ final class BLEManager: NSObject, ObservableObject {
                 link = .connected
                 synced = true
                 status = .demo
+                canLog = true
             }
         } else {
             central = CBCentralManager(delegate: self, queue: .main)
@@ -422,6 +439,8 @@ final class BLEManager: NSObject, ObservableObject {
         controlChar = nil
         scenesChar = nil
         otaChar = nil
+        logChar = nil
+        canLog = false
         queue = []
         writing = false
         downloading = false
@@ -469,6 +488,7 @@ extension BLEManager: CBCentralManagerDelegate {
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
         guard p == peripheral else { return }
         resetLink()
+        onLogLinkLost?()
         if updating { endUpdate(failed: "The connection dropped.") }
         if forgetting {
             forgetting = false
@@ -489,7 +509,7 @@ extension BLEManager: CBPeripheralDelegate {
             central?.cancelPeripheralConnection(p)
             return
         }
-        p.discoverCharacteristics([Self.controlUUID, Self.scenesUUID, Self.statusUUID, Self.infoUUID, Self.otaUUID], for: svc)
+        p.discoverCharacteristics([Self.controlUUID, Self.scenesUUID, Self.statusUUID, Self.infoUUID, Self.otaUUID, Self.logUUID], for: svc)
     }
 
     func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
@@ -510,6 +530,10 @@ extension BLEManager: CBPeripheralDelegate {
             case Self.otaUUID:
                 otaChar = c
                 p.setNotifyValue(true, for: c)
+            case Self.logUUID:
+                logChar = c
+                p.setNotifyValue(true, for: c)
+                canLog = true
             default:
                 break
             }
@@ -550,12 +574,15 @@ extension BLEManager: CBPeripheralDelegate {
             }
         case Self.otaUUID:
             handleOtaReply(data)
+        case Self.logUUID:
+            onLogPacket?(data)
         default:
             break
         }
     }
 
     func peripheral(_ p: CBPeripheral, didWriteValueFor c: CBCharacteristic, error: Error?) {
+        if c.uuid == Self.logUUID { return }  // log start / stop: frames (or none) are the answer
         if c.uuid == Self.otaUUID {  // begin / finish; their outcome arrives as a notification
             if error != nil, updating { endUpdate(failed: "The board refused the update.") }
             return

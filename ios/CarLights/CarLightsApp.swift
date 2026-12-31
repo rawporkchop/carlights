@@ -6,6 +6,7 @@ struct CarLightsApp: App {
     private static let demo = ProcessInfo.processInfo.arguments.contains("-demo")
     @StateObject private var store = Store(demo: CarLightsApp.demo)
     @StateObject private var ble = BLEManager(demo: CarLightsApp.demo)
+    @StateObject private var log = CANLogger()
     @Environment(\.scenePhase) private var phase
 
     var body: some Scene {
@@ -13,8 +14,10 @@ struct CarLightsApp: App {
             ContentView()
                 .environmentObject(store)
                 .environmentObject(ble)
+                .environmentObject(log)
                 .preferredColorScheme(.dark)
                 .onAppear {
+                    log.attach(ble)
                     // The board is the source of truth: whatever it reports replaces the local copy.
                     ble.onBoardState = { [store] presets, selected, autoMode in
                         store.applyBoard(presets: presets, selected: selected, autoMode: autoMode)

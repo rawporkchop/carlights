@@ -227,6 +227,8 @@ private struct BoardMenu: View {
     @EnvironmentObject private var ble: BLEManager
     @State private var confirmForget = false
     @State private var confirmUpdate = false
+    @State private var showLog = false
+    @EnvironmentObject private var log: CANLogger
     static let choices = [10, 30, 60, 120, 300]
 
     var body: some View {
@@ -248,11 +250,15 @@ private struct BoardMenu: View {
                 Section("Firmware \(board)") {
                     if board != fw.version {
                         Button("Update board to \(fw.version)", systemImage: "arrow.down.circle") { confirmUpdate = true }
-                            .disabled(!ble.canUpdateFirmware)
+                            .disabled(!ble.canUpdateFirmware || log.running)
                     } else {
                         Text("Up to date")
                     }
                 }
+            }
+            Section {
+                Button(log.running ? "CAN log (recording)" : "CAN log…", systemImage: "waveform.path.ecg") { showLog = true }
+                    .disabled(!(ble.isDemo || ble.canLog) && !log.running && log.savedLogs.isEmpty)
             }
             Divider()
             Button("Forget all phones", systemImage: "iphone.slash", role: .destructive) { confirmForget = true }
@@ -269,6 +275,10 @@ private struct BoardMenu: View {
         .buttonStyle(.plain)
         .glassEffect(.regular.tint(.white.opacity(0.18)).interactive(), in: .circle)
         .accessibilityLabel("Board settings")
+        .sheet(isPresented: $showLog) { CANLogView() }
+        .onAppear {  // simulator screenshots: "-demo -canlog" opens the log
+            if ble.isDemo, ProcessInfo.processInfo.arguments.contains("-canlog") { showLog = true }
+        }
         .confirmationDialog("Update the board?", isPresented: $confirmUpdate, titleVisibility: .visible) {
             Button("Update to \(BLEManager.bundledFirmware?.version ?? "")") { ble.updateFirmware() }
         } message: {

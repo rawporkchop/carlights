@@ -21,8 +21,10 @@
 // mode; phones download them on connect and upload their edits.
 //   control (read/write/notify)  2 bytes: mode (0 off, 1 auto), active scene
 //   scenes  (write/notify)       chunked upload/download, see scenes.h
-//   status  (read/notify)        13 bytes: car state + what the LEDs show
+//   status  (read/notify)        15 bytes: car state + what the LEDs show
 //   info     (read)              firmware name, version, pins
+//   ota      (write/notify)      firmware update, see below
+//   log      (write/notify)      raw CAN frames for the app's log, see canlog.h
 //
 // USB serial (115200, type "help") for bench tests, including "sim" to fake
 // car state without a bus.
@@ -44,6 +46,7 @@
 #include "routines.h"
 #include "scenes.h"
 #include "bonds.h"
+#include "canlog.h"
 
 #define FW_NAME    "CarLights"
 #define BLE_NAME   "oliverkl"  // what phones show; the app finds the board by service UUID
@@ -56,7 +59,7 @@
 static_assert(BLE_PIN >= 0 && BLE_PIN <= 999999, "BLE_PIN must be 6 digits");
 // Wrong PINs allowed per wake before the board stops accepting new phones.
 static const uint8_t PAIR_FAIL_LIMIT = 5;
-#define FW_VERSION "0.6.2"
+#define FW_VERSION "0.7.0"
 
 // ---------------------------------------------------------------- hardware --
 static const uint8_t CH_PINS[4] = {10, 7, 20, 6};  // R, G, B, W
@@ -93,6 +96,7 @@ static const uint64_t STUCK_RETRY_SLEEP_US = 60ULL * 1000000ULL;
 #define SCENES_UUID   "b5a65667-b8ed-487c-acd6-4317007ff3f6"
 #define STATUS_UUID   "8a2892eb-2905-4630-b61d-60323a45e787"
 #define INFO_UUID     "db9d36d9-f57d-43c0-b5bd-8bffecb8ecc5"
+#define LOG_UUID      "c3e0f4a2-7b19-4d6e-8f35-2a9b1d0e6c47"
 
 // ------------------------------------------------------------------ state --
 enum Mode : uint8_t { MODE_OFF = 0, MODE_AUTO = 1 };
@@ -135,6 +139,14 @@ static char canError[64] = "";
 static bool autoSleep = true;
 static uint32_t lastActivityMs = 0;  // last CAN frame, BLE write or serial command
 static uint32_t lastFrameMs = 0;
+
+// Raw CAN log for the app (canlog.h). The phone asks on the BLE host task;
+// loop() does the work.
+static volatile int8_t logRequest = -1;  // -1 nothing, 0 stop, 1 start
+static bool logOn = false;
+static canlog::Ring<256> logRing;  // about half a second of B-CAN traffic
+static uint32_t logDrops = 0, logMissedBase = 0, logSentMs = 0;
+static BLECharacteristic *logChar;
 
 // BLE writes arrive on the BLE host task; loop() handles them in order.
 struct BleMsg {
@@ -348,6 +360,7 @@ class OtaCallbacks : public BLECharacteristicCallbacks {
         if (n != 21) return otaReply({0x81, 1});
         if (otaActive) Update.abort();
         otaActive = false;
+        logRequest = 0;  // the update gets the whole link
         otaSize = d[1] | d[2] << 8 | d[3] << 16 | (uint32_t)d[4] << 24;
         otaWritten = 0;
         char md5[33];
@@ -411,6 +424,7 @@ class ServerCallbacks : public BLEServerCallbacks {
     }
     bleConnected = false;
     bleAuthed = false;
+    logRequest = 0;
     needAdvertise = true;
   }
   // NimBLE asks for the passkey only when a phone is pairing with the PIN.
@@ -432,6 +446,16 @@ class ServerCallbacks : public BLEServerCallbacks {
       kickPeer = true;
     }
   }
+};
+
+class LogCallbacks : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic *c) override {
+    String v = c->getValue();
+    if (!bleAuthed || v.length() != 1 || otaActive) return;
+    bleActivity = true;
+    logRequest = v[0] == 1 ? 1 : 0;
+  }
+  void onWrite(BLECharacteristic *, ble_gap_conn_desc *) override {}  // see QueueCallbacks
 };
 
 class QueueCallbacks : public BLECharacteristicCallbacks {
@@ -556,6 +580,9 @@ static void setupBle() {
                                                     BLECharacteristic::PROPERTY_NOTIFY | PAIRED);
   otaChar->setCallbacks(new OtaCallbacks());
 
+  logChar = svc->createCharacteristic(LOG_UUID, BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_NOTIFY | PAIRED);
+  logChar->setCallbacks(new LogCallbacks());
+
   BLECharacteristic *info = svc->createCharacteristic(INFO_UUID, BLECharacteristic::PROPERTY_READ | PAIRED);
   char infoStr[112];
   snprintf(infoStr, sizeof(infoStr), "%s %s; R=GPIO%u G=GPIO%u B=GPIO%u W=GPIO%u; CAN RX=GPIO%d", FW_NAME,
@@ -609,8 +636,16 @@ static void serviceCan() {
   int n = 0;
   while (n < 64 && twai_receive(&m, 0) == ESP_OK) {
     n++;
-    if (m.rtr) continue;
     uint8_t len = m.data_length_code > 8 ? 8 : m.data_length_code;
+    if (logOn) {
+      canlog::Frame f;
+      f.ms = millis();
+      f.id = m.identifier | (m.extd ? canlog::ID_EXT : 0) | (m.rtr ? canlog::ID_RTR : 0);
+      f.len = m.rtr ? 0 : len;
+      memcpy(f.data, m.data, f.len);
+      if (!logRing.push(f)) logDrops++;
+    }
+    if (m.rtr) continue;
     carState.apply(m.identifier, m.extd, m.data, len, printCarEvent);
   }
   if (n) lastActivityMs = lastFrameMs = millis();
@@ -631,6 +666,55 @@ static void printCar() {
     const int8_t o = carState.doorOpen[i], u = carState.unlocked[i];
     Serial.printf("car: %-10s %-7s %s\n", car::DOOR_NAMES[i], o < 0 ? "?" : (o ? "OPEN" : "closed"),
                   u < 0 ? "?" : (u ? "unlocked" : "locked"));
+  }
+}
+
+// Sends queued frames to the phone, as many notifications as the stack takes.
+static void serviceLog() {
+  int8_t req = logRequest;
+  if (req >= 0) {
+    logRequest = -1;
+    bool on = req == 1 && bleAuthed;
+    if (on && !logOn) {
+      twai_status_info_t st = {};
+      if (canRunning) twai_get_status_info(&st);
+      logMissedBase = st.rx_missed_count;
+      logRing.clear();
+      logDrops = 0;
+      logSentMs = 0;
+      // 15-30 ms connection interval: room for the bus's ~6 KB/s.
+      server->updateConnParams(server->getConnId(), 12, 24, 0, 400);
+      Serial.println("log: streaming CAN frames to the phone");
+    } else if (!on && logOn) {
+      Serial.printf("log: stopped, %lu frame(s) lost\n", (unsigned long)logDrops);
+    }
+    logOn = on;
+  }
+  if (!logOn) return;
+  if (!bleAuthed) {
+    logOn = false;
+    return;
+  }
+  uint32_t now = millis();
+  // Wait until a packet's worth is queued (or 40 ms), so each notify is full.
+  uint16_t mtu = server->getPeerMTU(server->getConnId());
+  size_t room = mtu > 3 ? min((size_t)(mtu - 3), (size_t)244) : 20;
+  bool due = logRing.size() >= room / 14 || (!logRing.empty() && now - logRing.at(0).ms >= 40) ||
+             now - logSentMs >= 1000;
+  if (!due) return;
+  twai_status_info_t st = {};
+  if (canRunning) twai_get_status_info(&st);
+  uint32_t drops = logDrops + (st.rx_missed_count - logMissedBase);
+  for (int sent = 0; sent < 6; sent++) {
+    uint8_t pkt[244];
+    size_t taken;
+    size_t n = canlog::pack(logRing, drops > 0xFFFF ? 0xFFFF : drops, now, pkt, room, taken);
+    os_mbuf *om = ble_hs_mbuf_from_flat(pkt, n);
+    if (!om) break;
+    if (ble_gatts_notify_custom(server->getConnId(), logChar->getHandle(), om) != 0) break;  // stack full: retry next loop
+    logRing.pop(taken);
+    logSentMs = now;
+    if (logRing.empty()) break;
   }
 }
 
@@ -890,6 +974,7 @@ void loop() {
   if (!testRunning) serviceRoutines();
   serviceFade();
   serviceStatus();
+  serviceLog();
   serviceStatusLed();
   serviceSleep();
   if (otaFinish) {

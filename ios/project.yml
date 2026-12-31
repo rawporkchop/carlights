@@ -25,6 +25,8 @@ targets:
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSBluetoothAlwaysUsageDescription: CarLights uses Bluetooth to control the LED strip in your car.
         ITSAppUsesNonExemptEncryption: false
+        UIFileSharingEnabled: true            # CAN logs show in Files › On My iPhone › CarLights
+        LSSupportsOpeningDocumentsInPlace: true
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait

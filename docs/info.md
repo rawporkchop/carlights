@@ -262,6 +262,33 @@ Safety:
 - Only a PIN-paired phone can send an update, and the board stays awake
   while one is running.
 
+**Raw CAN log (0.7.0):** ⋯ › CAN log… streams every frame the board
+receives to the phone, so you can sniff the bus without swapping in the
+CANable. It works like `canable_safe_sniffer.py`:
+- Choose a learning time (5–60 s). The app learns which bits change on their
+  own, then shows only bits that change after that: open a door and its bit
+  appears. "All frames" shows every frame instead.
+- Every frame is saved to a CSV file with the sniffer's columns
+  (`time_s,id,extended,rtr,len,data_hex`). Files are in the Files app
+  (On My iPhone › CarLights) and under Saved logs in the log screen, where you
+  can share or delete them. Times come from the board's clock.
+- Keep the app on screen: iOS pauses Bluetooth in the background, so the log
+  stops when the app leaves the screen, and the screen won't auto-lock while
+  logging. The log also stops if the link drops; the file keeps what arrived.
+- The board stays listen-only: logging only reads frames it already receives.
+- Logs can contain personal data the car broadcasts (such as a paired phone's
+  Bluetooth name). Keep them out of the repo.
+
+The log characteristic (`c3e0f4a2-7b19-4d6e-8f35-2a9b1d0e6c47`, paired links
+only): write `01` to start and `00` to stop. It stops by itself on disconnect
+and when an update begins. The board packs frames into notifications as
+described in `canlog.h`:
+`A1 t0_ms32 drops16` followed by frames `dt8 id32 len8 data[len]`, where bit 31
+of the id means extended and bit 30 means a remote frame. `drops` counts frames
+the board couldn't send (its 256-frame queue overflowed, or the CAN controller
+missed them); the app shows it as "lost". B-CAN runs at about 420 frames/s
+(~6 KB/s), so the board asks for a 15–30 ms connection interval while logging.
+
 **Pairing (0.5.0):**
 - Every characteristic needs an encrypted link whose key came from PIN
   pairing, so nobody nearby can read the car's lock state or change the

@@ -289,6 +289,19 @@ the board couldn't send (its 256-frame queue overflowed, or the CAN controller
 missed them); the app shows it as "lost". B-CAN runs at about 420 frames/s
 (~6 KB/s), so the board asks for a 15–30 ms connection interval while logging.
 
+**New characteristics and iOS's cache (0.7.2):** iOS remembers a paired
+board's characteristics and only looks again when the board sends Service
+Changed. Firmware that adds, removes or changes a characteristic must bump
+`GATT_LAYOUT` in `carlights.ino`; at boot the board then flags the change, and
+NimBLE tells each paired phone as soon as it reconnects. The board saves each
+phone's Service Changed subscription with its pairing (`bonds.h`), and only
+that one: the app subscribes to everything else on every connection, and
+storing those would overflow NimBLE's 8 slots with a second phone, which
+NimBLE handles by deleting the oldest pairing. Phones paired under older
+firmware get the notice directly on their first connection. The app also
+retries a stalled scene download, so a notice arriving mid-sync can't leave it
+stuck.
+
 **Pairing (0.5.0):**
 - Every characteristic needs an encrypted link whose key came from PIN
   pairing, so nobody nearby can read the car's lock state or change the

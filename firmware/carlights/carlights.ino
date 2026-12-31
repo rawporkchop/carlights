@@ -39,7 +39,6 @@
 #include <driver/gpio.h>
 #include <driver/twai.h>
 #include <esp_sleep.h>
-#include <services/gatt/ble_svc_gatt.h>
 #include <freertos/queue.h>
 #include <math.h>
 
@@ -60,7 +59,7 @@
 static_assert(BLE_PIN >= 0 && BLE_PIN <= 999999, "BLE_PIN must be 6 digits");
 // Wrong PINs allowed per wake before the board stops accepting new phones.
 static const uint8_t PAIR_FAIL_LIMIT = 5;
-#define FW_VERSION "0.7.1"
+#define FW_VERSION "0.7.2"
 
 // ---------------------------------------------------------------- hardware --
 static const uint8_t CH_PINS[4] = {10, 7, 20, 6};  // R, G, B, W
@@ -597,6 +596,29 @@ static void setupBle() {
   BLEDevice::startAdvertising();
 }
 
+// iOS caches a paired board's characteristics and only looks again when the
+// board says they changed (Service Changed). Bump GATT_LAYOUT whenever a
+// characteristic is added, removed or changes properties.
+//   1: up to 0.6.x    2: 0.7.0, the log characteristic
+static const uint8_t GATT_LAYOUT = 2;
+static bool gattChangedPending = false;
+
+// After setupBle (the GATT table starts with advertising). Phones whose
+// Service Changed subscription the board remembers get the notice from NimBLE
+// as soon as they reconnect. Older firmware didn't remember it, so if there
+// are none, the first paired phone to connect is told directly.
+static void checkGattLayout() {
+  if (prefs.getUChar("gattlayout", 0) == GATT_LAYOUT) return;
+  prefs.putUChar("gattlayout", GATT_LAYOUT);
+  if (bonds::phones() == 0) return;  // nobody has a cached copy
+  if (bonds::serviceChangedListeners() > 0) {
+    ble_svc_gatt_changed(0x0001, 0xFFFF);
+    Serial.println("ble: characteristics changed; paired phones are told when they reconnect");
+  } else {
+    gattChangedPending = true;
+  }
+}
+
 // ------------------------------------------------------------- CAN receive --
 static void printCarEvent(const char *text) { Serial.printf("car: %s\n", text); }
 
@@ -966,6 +988,7 @@ void setup() {
   sleepAfterIdleS = clampSleep(prefs.getUShort("sleep", SLEEP_DEFAULT_S));
   loadScenes();
   setupBle();
+  checkGattLayout();
 }
 
 void loop() {
@@ -1000,13 +1023,15 @@ void loop() {
   }
   if (markValid) {
     markValid = false;
-    // iOS caches a paired board's services. After new firmware (which may
-    // add characteristics), tell the phone once that they changed, so it
-    // looks again instead of using its old list.
-    if (prefs.getString("gattver", "") != FW_VERSION) {
-      ble_svc_gatt_changed(0x0001, 0xFFFF);
-      prefs.putString("gattver", FW_VERSION);
-      Serial.println("ble: told the phone the services changed");
+    if (gattChangedPending) {  // see checkGattLayout
+      gattChangedPending = false;
+      // Sent straight to this phone: it may have subscribed only under the
+      // older firmware, which didn't remember that.
+      uint8_t range[4] = {0x01, 0x00, 0xFF, 0xFF};  // every handle
+      uint16_t h = bonds::serviceChangedHandle();
+      os_mbuf *om = h ? ble_hs_mbuf_from_flat(range, sizeof(range)) : nullptr;
+      if (om && ble_gatts_indicate_custom(server->getConnId(), h, om) == 0)  // takes om either way
+        Serial.println("ble: told the phone the characteristics changed");
     }
     esp_ota_img_states_t st;
     if (esp_ota_get_state_partition(esp_ota_get_running_partition(), &st) == ESP_OK && st == ESP_OTA_IMG_PENDING_VERIFY) {
